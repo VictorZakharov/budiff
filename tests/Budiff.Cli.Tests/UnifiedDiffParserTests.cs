@@ -99,6 +99,65 @@ public sealed class UnifiedDiffParserTests
         Assert.Equal("No text changes in unified diff.", files[1].Diff.Placeholder);
     }
 
+    // In a hunk, "--- x" is the removed line "-- x" (an SQL comment) and
+    // "+++ x" the added line "++ x": the hunk's line counts tell them from a
+    // file's header.
+    [Theory]
+    [InlineData("@@ -1,3 +1,2 @@", "--- old comment", DiffKind.Removed, "-- old comment")]
+    [InlineData("@@ -1,2 +1,3 @@", "+++ counter;", DiffKind.Added, "++ counter;")]
+    public void Parse_KeepsHunkLinesThatLookLikeFileHeaders(string hunk, string line, DiffKind kind, string text)
+    {
+        var file = Assert.Single(UnifiedDiffParser.Parse(string.Join('\n', new[]
+        {
+            "diff --git a/q.sql b/q.sql",
+            "--- a/q.sql",
+            "+++ b/q.sql",
+            hunk,
+            " select 1;",
+            line,
+            " select 2;",
+        })));
+
+        Assert.Equal("q.sql", file.File.Path);
+        Assert.Equal(GitFileState.Modified, file.File.State);
+        Assert.Equal(new[] { DiffKind.Unchanged, kind, DiffKind.Unchanged }, file.Diff.Rows!.Select(r => r.Kind));
+        Assert.Equal(text, file.Diff.Rows![1].OldText ?? file.Diff.Rows![1].NewText);
+    }
+
+    [Fact]
+    public void Parse_ReadsAFileHeaderRightAfterAFinishedHunk()
+    {
+        // A plain `diff -u` of two files has no "diff --git" line between
+        // them: the second header must not become a changed line.
+        var file = Assert.Single(UnifiedDiffParser.Parse(string.Join('\n', new[]
+        {
+            "--- a/one.sql",
+            "+++ b/one.sql",
+            "@@ -1 +1 @@",
+            "--- old",
+            "+-- new",
+            "--- a/two.sql",
+            "+++ b/two.sql",
+            "@@ -1 +1 @@",
+            "-before",
+            "+after",
+        })));
+
+        Assert.Equal("two.sql", file.File.Path);
+        Assert.Equal(new[] { "-- old", "before" }, file.Diff.Rows!.Select(r => r.OldText));
+        Assert.Equal(new[] { "-- new", "after" }, file.Diff.Rows!.Select(r => r.NewText));
+    }
+
+    [Fact]
+    public void Parse_KeepsAnUnchangedBlankLineWrittenWithoutItsSpace()
+    {
+        // git with diff.suppressBlankEmpty; a blank line after the hunk is not part of it.
+        var file = Assert.Single(UnifiedDiffParser.Parse("--- a/x\n+++ b/x\n@@ -1,3 +1,3 @@\n one\n\n-two\n+three\n\n"));
+
+        Assert.Equal(new[] { DiffKind.Unchanged, DiffKind.Unchanged, DiffKind.Modified }, file.Diff.Rows!.Select(r => r.Kind));
+        Assert.Equal(3, file.Diff.Rows![2].OldNo);
+    }
+
     [Fact]
     public void Run_RendersRedirectedUnifiedDiffWithoutRepositoryAccess()
     {

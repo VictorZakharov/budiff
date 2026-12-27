@@ -16,6 +16,12 @@ internal static partial class UnifiedDiffParser
 
         foreach (var line in SplitLines(text))
         {
+            // Before any header: "--- x" can be the removed line "-- x".
+            if (current?.TryAddHunkLine(line) == true)
+            {
+                continue;
+            }
+
             if (line.StartsWith("diff --git ", StringComparison.Ordinal))
             {
                 AddCurrent();
@@ -155,7 +161,7 @@ internal static partial class UnifiedDiffParser
             : path;
     }
 
-    [GeneratedRegex(@"^@@ -(?<old>\d+)(?:,\d+)? \+(?<new>\d+)(?:,\d+)? @@", RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"^@@ -(?<old>\d+)(?:,(?<oldCount>\d+))? \+(?<new>\d+)(?:,(?<newCount>\d+))? @@", RegexOptions.CultureInvariant)]
     private static partial Regex BuildHunkHeaderPattern();
 
     private sealed class FileBuilder
@@ -165,6 +171,9 @@ internal static partial class UnifiedDiffParser
         private readonly List<PendingLine> _added = new();
         private int _oldLine;
         private int _newLine;
+        // Lines the current hunk's header still promises.
+        private int _oldLeft;
+        private int _newLeft;
         private bool _hasMetadata;
         private bool _inHunk;
         private bool _isBinary;
@@ -222,6 +231,8 @@ internal static partial class UnifiedDiffParser
         public void StartHunk(string header)
         {
             FlushPending();
+            _oldLeft = 0;
+            _newLeft = 0;
 
             var match = HunkHeaderPattern.Match(header);
             if (!match.Success)
@@ -232,7 +243,37 @@ internal static partial class UnifiedDiffParser
 
             _oldLine = int.Parse(match.Groups["old"].Value);
             _newLine = int.Parse(match.Groups["new"].Value);
+            _oldLeft = LineCount(match.Groups["oldCount"]);
+            _newLeft = LineCount(match.Groups["newCount"]);
             _inHunk = true;
+
+            // "@@ -1 +1 @@": a count left out is one line.
+            static int LineCount(Group count) => count.Success ? int.Parse(count.Value) : 1;
+        }
+
+        // Adds a line the hunk's header still promises; false when the line is
+        // not one, so it may be the next header.
+        public bool TryAddHunkLine(string line)
+        {
+            // git can write an unchanged blank line without its leading space
+            // (diff.suppressBlankEmpty).
+            var marker = line.Length == 0 ? ' ' : line[0];
+            var promised = marker switch
+            {
+                ' ' => _oldLeft > 0 && _newLeft > 0,
+                '-' => _oldLeft > 0,
+                '+' => _newLeft > 0,
+                _ => false,
+            };
+            if (!promised)
+            {
+                return false;
+            }
+
+            _oldLeft -= marker == '+' ? 0 : 1;
+            _newLeft -= marker == '-' ? 0 : 1;
+            AddHunkLine(line.Length == 0 ? " " : line);
+            return true;
         }
 
         public void AddHunkLine(string line)
