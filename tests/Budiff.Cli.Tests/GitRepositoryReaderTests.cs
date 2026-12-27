@@ -7,6 +7,49 @@ namespace Budiff.Cli.Tests;
 [Collection("GitRepositoryReader environment")]
 public sealed class GitRepositoryReaderTests
 {
+    // The command line end to end: the list, one file's diff, and a file that
+    // did not change.
+    [Fact]
+    public void CliRun_RendersTheRepository()
+    {
+        using var repo = TempRepo.Create();
+        repo.Write("sub/a.txt", "one\n");
+        repo.Commit("initial", "Alice");
+        repo.Write("sub/a.txt", "one\ntwo\n");
+
+        (int Exit, string Output, string Error) Run(params string[] args)
+        {
+            var output = new StringWriter();
+            var error = new StringWriter();
+            return (BudiffCli.Run(args, TextReader.Null, output, error, inputRedirected: false, workingDirectory: repo.Root), output.ToString(), error.ToString());
+        }
+
+        var overview = Run();
+        Assert.Equal((0, string.Empty), (overview.Exit, overview.Error));
+        Assert.Contains("repo: ", overview.Output);
+        Assert.Contains("scope: .", overview.Output);
+        Assert.Contains("period: last 30 days", overview.Output);
+        Assert.Contains("period: all time", Run("--days", "0").Output);
+
+        var list = Run("--json");
+        Assert.Equal(0, list.Exit);
+        Assert.Contains("sub/a.txt", list.Output);
+
+        var diff = Run("sub/a.txt");
+        Assert.Equal(0, diff.Exit);
+        Assert.Contains("two", diff.Output);
+        Assert.StartsWith("{", Run("sub/a.txt", "--json").Output);
+
+        var missing = Run("gone.txt");
+        Assert.Equal((1, string.Empty), (missing.Exit, missing.Output));
+        Assert.Contains("No changed file matched 'gone.txt'.", missing.Error);
+
+        var bad = Run("--nope");
+        Assert.Equal((2, string.Empty), (bad.Exit, bad.Output));
+        Assert.Contains("Unknown option '--nope'.", bad.Error);
+        Assert.Contains("Usage:", Run("--help").Output);
+    }
+
     [Fact]
     public void ListChanges_RespectsFolderScopeAndGitRootScope()
     {

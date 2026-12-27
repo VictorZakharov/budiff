@@ -202,7 +202,7 @@ internal static class AnsiRenderer
 
     // Renders one diff pane with syntax-colored foregrounds, a background tint for
     // changed lines, and a stronger tint on intra-line changed segments.
-    private static string ComposeSide(
+    internal static string ComposeSide(
         int? lineNo,
         string? text,
         List<SyntaxChunk>? runs,

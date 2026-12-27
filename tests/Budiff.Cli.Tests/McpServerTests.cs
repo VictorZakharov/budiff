@@ -51,6 +51,29 @@ public sealed class McpServerTests
         Assert.Equal("budiff", response.RootElement.GetProperty("result").GetProperty("serverInfo").GetProperty("name").GetString());
     }
 
+    // What is not a request with an id gets an "invalid" answer only when
+    // there is an id to answer to.
+    [Theory]
+    [InlineData("{not json", "null -32700 Parse error")]
+    [InlineData("[]", "null -32600 Invalid Request")]
+    [InlineData("""{"id":1}""", "1 -32600 Invalid Request")]
+    [InlineData("""{"id":"a","method":2}""", "\"a\" -32600 Invalid Request")]
+    [InlineData("""{"id":1,"method":"nope"}""", "1 -32601 Method not found")]
+    [InlineData("""{"method":2}""", null)]
+    [InlineData("{}", null)]
+    [InlineData("""{"method":"nope"}""", null)]
+    public void Run_AnswersBadMessages(string line, string? answer)
+    {
+        var responses = Run(line, Directory.GetCurrentDirectory()).Select(r => r.RootElement).Select(r =>
+            $"{(r.TryGetProperty("id", out var id) ? id.GetRawText() : "null")} {r.GetProperty("error").GetProperty("code")} {r.GetProperty("error").GetProperty("message").GetString()}");
+
+        Assert.Equal(answer is null ? [] : new[] { answer }, responses);
+    }
+
+    [Fact]
+    public void Run_AnswersPing()
+        => Assert.Equal("{}", Assert.Single(Run("""{"id":1,"method":"ping"}""", Directory.GetCurrentDirectory())).RootElement.GetProperty("result").GetRawText());
+
     [Fact]
     public void ListChanges_ReturnsStructuredChangeList()
     {
