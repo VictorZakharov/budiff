@@ -226,17 +226,7 @@ public sealed partial class CodeAnalysisRow : ObservableObject
 
         for (var i = 0; i < fresh.Count; i++)
         {
-            var path = fresh[i].RelativePath;
-            var at = -1;
-            for (var j = i; j < rows.Count; j++)
-            {
-                if (string.Equals(rows[j].RelativePath, path, StringComparison.OrdinalIgnoreCase))
-                {
-                    at = j;
-                    break;
-                }
-            }
-
+            var at = IndexOfPath(rows, fresh[i].RelativePath, from: i);
             if (at < 0 || rows[at].IsFile != fresh[i].IsFile || rows[at].Name != fresh[i].Name)
             {
                 if (at >= 0)
@@ -256,6 +246,19 @@ public sealed partial class CodeAnalysisRow : ObservableObject
             rows[i].Take(fresh[i]);
             Merge(rows[i].Children, fresh[i].Children);
         }
+    }
+
+    private static int IndexOfPath(ObservableCollection<CodeAnalysisRow> rows, string path, int from)
+    {
+        for (var i = from; i < rows.Count; i++)
+        {
+            if (string.Equals(rows[i].RelativePath, path, StringComparison.OrdinalIgnoreCase))
+            {
+                return i;
+            }
+        }
+
+        return -1;
     }
 
     public IEnumerable<CodeAnalysisRow> SelfAndDescendants()
@@ -532,24 +535,7 @@ public sealed partial class CodeAnalysisPanelViewModel : ObservableObject
             ForgetCommitReturn();
         }
 
-        // A refresh of the same folder keeps what the reader set up: the tree
-        // stays on screen while it scans, then only rows whose numbers changed
-        // change (see CodeAnalysisRow.Merge) - open folders, the selection and
-        // the scroll stay; so do the filters and the sort.
-        var refresh = string.Equals(root, _root, StringComparison.OrdinalIgnoreCase) && Roots.Count > 0;
-        CaptureExpansion();
-        ClearPullRequest();
-        _root = root;
-        _ready = false;
-        _mergeRows = refresh;
-        if (!refresh)
-        {
-            Roots = new ObservableCollection<CodeAnalysisRow>();
-            _expanded.Clear();
-            Extensions.Clear();
-            Authors.Clear();
-        }
-
+        var refresh = ResetForLoad(root);
         if (string.IsNullOrEmpty(root) || !Directory.Exists(root))
         {
             ShowMessage("No folder is open.");
@@ -575,6 +561,36 @@ public sealed partial class CodeAnalysisPanelViewModel : ObservableObject
             return;
         }
 
+        await ScanFolderAsync(root, refresh);
+    }
+
+    // Leaves what was loaded behind; true when root is the folder shown.
+    private bool ResetForLoad(string root)
+    {
+        // A refresh of the same folder keeps what the reader set up: the tree
+        // stays on screen while it scans, then only rows whose numbers changed
+        // change (see CodeAnalysisRow.Merge) - open folders, the selection and
+        // the scroll stay; so do the filters and the sort.
+        var refresh = string.Equals(root, _root, StringComparison.OrdinalIgnoreCase) && Roots.Count > 0;
+        CaptureExpansion();
+        ClearPullRequest();
+        _root = root;
+        _ready = false;
+        _mergeRows = refresh;
+        if (!refresh)
+        {
+            Roots = new ObservableCollection<CodeAnalysisRow>();
+            _expanded.Clear();
+            Extensions.Clear();
+            Authors.Clear();
+        }
+
+        return refresh;
+    }
+
+    // The working tree and the selected period's history.
+    private async Task ScanFolderAsync(string root, bool refresh)
+    {
         var (gen, ct) = StartLoad();
         ShowMessage("Scanning...");
         try
@@ -637,43 +653,17 @@ public sealed partial class CodeAnalysisPanelViewModel : ObservableObject
     internal FolderSummary SummarizeFolder(CodeAnalysisRow row)
     {
         var path = row.RelativePath.Replace('\\', '/');
-        var files = new List<FolderSummaryFile>();
-        var fileCount = 0;
-        if (row.Node is { } node)
+        var leaves = row.Node is { } node ? Leaves(node).ToList() : new List<AnalysisNode>();
+        var files = leaves.Where(leaf => leaf.Added + leaf.Removed != 0).Select(leaf => new FolderSummaryFile
         {
-            foreach (var leaf in Leaves(node))
-            {
-                fileCount++;
-                if (leaf.Added + leaf.Removed == 0)
-                {
-                    continue;
-                }
-
-                var isNew = leaf.Removed == 0 && leaf.Added >= leaf.Lines.Total;
-                files.Add(new FolderSummaryFile
-                {
-                    Path = Under(path, leaf.RelativePath),
-                    Change = isNew ? FolderFileChange.New : FolderFileChange.Modified,
-                    Added = leaf.Added,
-                    Removed = leaf.Removed,
-                });
-            }
-        }
-
-        var windowed = _appliedPullRequest is not null || _appliedCommit is not null || _appliedDays is > 0;
-        if (_history is not null && windowed && _scan is { Truncated: false } scan && row.Node?.Kind is AnalysisNodeKind.Folder or AnalysisNodeKind.Project)
+            Path = Under(path, leaf.RelativePath),
+            Change = leaf.Removed == 0 && leaf.Added >= leaf.Lines.Total ? FolderFileChange.New : FolderFileChange.Modified,
+            Added = leaf.Added,
+            Removed = leaf.Removed,
+        }).ToList();
+        if (row.Node?.Kind is AnalysisNodeKind.Folder or AnalysisNodeKind.Project)
         {
-            var scanned = new HashSet<string>(scan.Files.Select(f => f.RelativePath), StringComparer.OrdinalIgnoreCase);
-            var prefix = path.Length == 0 ? string.Empty : path + "/";
-            foreach (var (gone, h) in _history.ByPath)
-            {
-                if (h is { Added: 0, Removed: > 0 }
-                    && gone.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
-                    && !scanned.Contains(gone))
-                {
-                    files.Add(new FolderSummaryFile { Path = Under(path, gone), Change = FolderFileChange.Deleted, Removed = h.Removed });
-                }
-            }
+            files.AddRange(DeletedUnder(path));
         }
 
         // Biggest change first, then by path.
@@ -687,7 +677,7 @@ public sealed partial class CodeAnalysisPanelViewModel : ObservableObject
         {
             Path = path.Length == 0 ? Path.GetFileName(Path.TrimEndingDirectorySeparator(_root)) : path,
             Period = DescribeAppliedPeriod(),
-            Files = fileCount,
+            Files = leaves.Count,
             Changed = files.Count,
             New = files.Count(f => f.Change == FolderFileChange.New),
             Modified = files.Count(f => f.Change == FolderFileChange.Modified),
@@ -700,10 +690,34 @@ public sealed partial class CodeAnalysisPanelViewModel : ObservableObject
 
         static IEnumerable<AnalysisNode> Leaves(AnalysisNode node)
             => node.IsFile ? new[] { node } : node.Children.SelectMany(Leaves);
-
-        static string Under(string folder, string file)
-            => folder.Length > 0 && file.StartsWith(folder + "/", StringComparison.OrdinalIgnoreCase) ? file[(folder.Length + 1)..] : file;
     }
+
+    // The files the applied period deleted under a folder (none when it has
+    // no start to delete from, or the scan stopped early).
+    private IEnumerable<FolderSummaryFile> DeletedUnder(string folder)
+    {
+        var windowed = _appliedPullRequest is not null || _appliedCommit is not null || _appliedDays is > 0;
+        if (_history is null || !windowed || _scan is not { Truncated: false } scan)
+        {
+            yield break;
+        }
+
+        var scanned = new HashSet<string>(scan.Files.Select(f => f.RelativePath), StringComparer.OrdinalIgnoreCase);
+        var prefix = folder.Length == 0 ? string.Empty : folder + "/";
+        foreach (var (gone, h) in _history.ByPath)
+        {
+            if (h is { Added: 0, Removed: > 0 }
+                && gone.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
+                && !scanned.Contains(gone))
+            {
+                yield return new FolderSummaryFile { Path = Under(folder, gone), Change = FolderFileChange.Deleted, Removed = h.Removed };
+            }
+        }
+    }
+
+    // A file's path from inside the folder.
+    private static string Under(string folder, string file)
+        => folder.Length > 0 && file.StartsWith(folder + "/", StringComparison.OrdinalIgnoreCase) ? file[(folder.Length + 1)..] : file;
 
     // What the applied numbers cover, in words.
     private string DescribeAppliedPeriod()
@@ -834,11 +848,6 @@ public sealed partial class CodeAnalysisPanelViewModel : ObservableObject
 
         CaptureExpansion();
 
-        var included = Extensions.Where(x => x.Included).Select(x => x.Extension).ToHashSet(StringComparer.Ordinal);
-        ISet<string>? extensionFilter = included.Count == Extensions.Count ? null : included;
-        var pickedAuthors = Authors.Where(a => a.Included).Select(a => a.Author).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        ISet<string>? authorFilter = Authors.Count > 0 && pickedAuthors.Count < Authors.Count ? pickedAuthors : null;
-
         // The tree is always built UNFILTERED by search; the search pass below hides
         // rows in place so keystrokes never rebuild the tree (instant search).
         var root = AnalysisTreeBuilder.Build(
@@ -847,10 +856,10 @@ public sealed partial class CodeAnalysisPanelViewModel : ObservableObject
             SelectedGrouping.Value,
             SortKey,
             SortAscending,
-            extensionFilter,
+            PickedExtensions(),
             search: null,
             allTime: !Historical,
-            includedAuthors: authorFilter);
+            includedAuthors: PickedAuthors());
 
         var fresh = root.Children.Select(n => BuildRow(n, depth: 0)).ToList();
         if (_mergeRows && Roots.Count > 0)
@@ -869,6 +878,19 @@ public sealed partial class CodeAnalysisPanelViewModel : ObservableObject
         ApplySearch();
         _lastRoot = root;
         RebuildCity();
+    }
+
+    // What the filters let through; null when they hide nothing.
+    private ISet<string>? PickedExtensions()
+    {
+        var picked = Extensions.Where(x => x.Included).Select(x => x.Extension).ToHashSet(StringComparer.Ordinal);
+        return picked.Count == Extensions.Count ? null : picked;
+    }
+
+    private ISet<string>? PickedAuthors()
+    {
+        var picked = Authors.Where(a => a.Included).Select(a => a.Author).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        return picked.Count < Authors.Count ? picked : null;
     }
 
     // Expands every folder, and remembers it across tree rebuilds.
@@ -1481,15 +1503,7 @@ public sealed partial class CodeAnalysisPanelViewModel : ObservableObject
         {
             if (refresh)
             {
-                var shown = pullRequest;
                 pullRequest = await LatestAsync(PullRequests, pullRequest, ct);
-                if (pullRequest.HeadRefOid != shown.HeadRefOid || pullRequest.BaseRefOid != shown.BaseRefOid)
-                {
-                    // Rewritten: the commits may arrive in a fetch below. The
-                    // warm cat-file would find them too (git rescans its packs
-                    // on a miss), but a fresh one starts from the new state.
-                    Budiff.Git.GitRepositoryReader.ReleaseSharedGit();
-                }
             }
 
             var range = await PullRequests.ResolveAsync(pullRequest, ct);
@@ -1506,19 +1520,7 @@ public sealed partial class CodeAnalysisPanelViewModel : ObservableObject
                 return;
             }
 
-            _localCommits = (pullRequest.Number, local);
-            _appliedPullRequest = range;
-            _appliedCommit = null;
-            _scan = snapshot.Scan;
-            _history = snapshot.History;
-            SelectPeriodQuietly(Periods.First(p => p.IsPullRequest));
-            _appliedPeriod = SelectedPeriod;
-            _appliedDays = null;
-            PullRequestLabel = $"#{pullRequest.Number} {pullRequest.Title}";
-            ForgetCommitReturn();
-            GitAvailable = true;
-            LoadFilters(_scan, _history, preserveSelection: _ready || refresh);
-            _ready = true;
+            TakePullRequest(pullRequest, range, snapshot, local, keepFilters: _ready || refresh);
         }
         catch (Exception) when (!IsCurrentLoad(gen))
         {
@@ -1545,18 +1547,47 @@ public sealed partial class CodeAnalysisPanelViewModel : ObservableObject
         HistoryApplied?.Invoke();
     }
 
+    // A loaded PR becomes what the view shows.
+    private void TakePullRequest(PullRequestInfo pullRequest, PullRequestRange range, CodeAnalysisSnapshot snapshot, IReadOnlyList<HistoryCommit> local, bool keepFilters)
+    {
+        _localCommits = (pullRequest.Number, local);
+        _appliedPullRequest = range;
+        _appliedCommit = null;
+        _scan = snapshot.Scan;
+        _history = snapshot.History;
+        SelectPeriodQuietly(Periods.First(p => p.IsPullRequest));
+        _appliedPeriod = SelectedPeriod;
+        _appliedDays = null;
+        PullRequestLabel = $"#{pullRequest.Number} {pullRequest.Title}";
+        ForgetCommitReturn();
+        GitAvailable = true;
+        LoadFilters(_scan, _history, preserveSelection: keepFilters);
+        _ready = true;
+    }
+
     // GitHub's current view of the PR; the known one when GitHub cannot be
     // asked (offline, signed out) - its commits are local, so it still loads.
-    private static async Task<PullRequestInfo> LatestAsync(IPullRequestSource source, PullRequestInfo pullRequest, CancellationToken ct)
+    private static async Task<PullRequestInfo> LatestAsync(IPullRequestSource source, PullRequestInfo shown, CancellationToken ct)
     {
+        PullRequestInfo latest;
         try
         {
-            return await source.RefreshAsync(pullRequest, ct);
+            latest = await source.RefreshAsync(shown, ct);
         }
         catch (PullRequestSourceException)
         {
-            return pullRequest;
+            return shown;
         }
+
+        if (latest.HeadRefOid != shown.HeadRefOid || latest.BaseRefOid != shown.BaseRefOid)
+        {
+            // Rewritten: the commits may arrive in a fetch later on. The
+            // warm cat-file would find them too (git rescans its packs
+            // on a miss), but a fresh one starts from the new state.
+            Budiff.Git.GitRepositoryReader.ReleaseSharedGit();
+        }
+
+        return latest;
     }
 
     public async Task ApplyCommitAsync(CommitDetails commit)
@@ -1661,22 +1692,10 @@ public sealed partial class CodeAnalysisPanelViewModel : ObservableObject
         }
 
         var days = SinceDays;
-        if (ConfirmExpensive is not null && _msPerCommit > 0)
+        if (!await ConfirmPeriodAsync(days))
         {
-            var count = await Task.Run(() => GitHistory.CountCommits(_root, days));
-            var estimateMs = count * _msPerCommit;
-            if (estimateMs > WarnThresholdMs && count > _appliedCommitCount)
-            {
-                var seconds = Math.Max(1, (int)Math.Round(estimateMs / 1000.0));
-                var ok = await ConfirmExpensive($"{SelectedPeriod.Label} covers {count:N0} commits and may take about {seconds}s to analyze. Continue?");
-                if (!ok)
-                {
-                    _suspendRebuild = true;
-                    SelectedPeriod = _appliedPeriod;
-                    _suspendRebuild = false;
-                    return;
-                }
-            }
+            SelectPeriodQuietly(_appliedPeriod);
+            return;
         }
 
         var (gen, ct) = StartLoad();
@@ -1684,29 +1703,25 @@ public sealed partial class CodeAnalysisPanelViewModel : ObservableObject
         {
             var sw = Stopwatch.StartNew();
             var root = _root;
-            if (_folderScan is null)
+            var scan = _folderScan;
+            HistoryResult? history;
+            if (scan is null)
             {
                 // Opened on a commit or a PR: the working tree was never scanned.
-                var snapshot = await Task.Run(() => CodeAnalysisRepositoryReader.Load(root, days, ct));
-                if (!IsCurrentLoad(gen))
-                {
-                    return;
-                }
-
-                _folderScan = snapshot.Scan;
-                _history = snapshot.History;
+                (scan, history) = await Task.Run(() => CodeAnalysisRepositoryReader.Load(root, days, ct));
             }
             else
             {
-                var history = await Task.Run(() => GitHistory.Load(root, days, ct));
-                if (!IsCurrentLoad(gen))
-                {
-                    return;
-                }
-
-                _history = history;
+                history = await Task.Run(() => GitHistory.Load(root, days, ct));
             }
 
+            if (!IsCurrentLoad(gen))
+            {
+                return;
+            }
+
+            _folderScan = scan;
+            _history = history;
             RecordTiming(sw.ElapsedMilliseconds, _history?.CommitCount ?? 0);
             ClearPullRequest();
             ForgetCommitReturn();
@@ -1731,6 +1746,26 @@ public sealed partial class CodeAnalysisPanelViewModel : ObservableObject
 
         Rebuild();
         HistoryApplied?.Invoke();
+    }
+
+    // Asks before a window that, going by the last load, takes long to
+    // analyze; false: not wanted.
+    private async Task<bool> ConfirmPeriodAsync(int? days)
+    {
+        if (ConfirmExpensive is null || _msPerCommit <= 0)
+        {
+            return true;
+        }
+
+        var count = await Task.Run(() => GitHistory.CountCommits(_root, days));
+        var estimateMs = count * _msPerCommit;
+        if (estimateMs <= WarnThresholdMs || count <= _appliedCommitCount)
+        {
+            return true;
+        }
+
+        var seconds = Math.Max(1, (int)Math.Round(estimateMs / 1000.0));
+        return await ConfirmExpensive($"{SelectedPeriod.Label} covers {count:N0} commits and may take about {seconds}s to analyze. Continue?");
     }
 
     private (int Gen, CancellationToken Token) StartLoad()

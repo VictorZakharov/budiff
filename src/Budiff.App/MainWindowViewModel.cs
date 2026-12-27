@@ -152,26 +152,32 @@ public sealed partial class MainWindowViewModel : ObservableObject
         if (_pendingOpen is { } pending && _scope is { } scope && Analysis.AppliedCommit is not null)
         {
             _pendingOpen = null;
-            var inScope = scope.ScopePrefix.Length > 0 && pending.StartsWith(scope.ScopePrefix + "/", StringComparison.OrdinalIgnoreCase)
-                ? pending[(scope.ScopePrefix.Length + 1)..]
-                : pending;
-            var row = Analysis.Reveal(inScope);
-            if (row is not null)
-            {
-                RowRevealed?.Invoke(row);
-            }
-
-            if (row is null || row.IsFile)
-            {
-                ShowFile(Path.Combine(scope.RepositoryRoot, pending.Replace('/', Path.DirectorySeparatorChar)), pending);
-            }
-
+            OpenPending(scope, pending);
             return;
         }
 
         if (_openTarget is not null && CurrentTarget() != _openTarget)
         {
             ReloadOpenDiff();
+        }
+    }
+
+    // The path a window was opened for (from the repository root): its row is
+    // revealed, and a file - in the tree or not - opens.
+    private void OpenPending(GitRepositoryScope scope, string path)
+    {
+        var inScope = scope.ScopePrefix.Length > 0 && path.StartsWith(scope.ScopePrefix + "/", StringComparison.OrdinalIgnoreCase)
+            ? path[(scope.ScopePrefix.Length + 1)..]
+            : path;
+        var row = Analysis.Reveal(inScope);
+        if (row is not null)
+        {
+            RowRevealed?.Invoke(row);
+        }
+
+        if (row is null || row.IsFile)
+        {
+            ShowFile(Path.Combine(scope.RepositoryRoot, path.Replace('/', Path.DirectorySeparatorChar)), path);
         }
     }
 

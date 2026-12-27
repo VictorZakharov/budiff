@@ -90,38 +90,42 @@ public sealed partial class MainWindow : Window
             StartCityBench(benchReport);
         }
 
-        // In the city, Enter in the search box flies to the best match.
-        FilterBox.AddHandler(KeyDownEvent, (_, e) =>
-        {
-            if (e.Key == Key.Enter && _viewModel.Analysis.IsCityView)
-            {
-                CodeCity.FlyToBestMatch();
-                e.Handled = true;
-            }
-        }, RoutingStrategies.Tunnel);
+        FilterBox.AddHandler(KeyDownEvent, OnFilterBoxKeyDown, RoutingStrategies.Tunnel);
+        AddHandler(KeyDownEvent, OnViewModeKeyDown, RoutingStrategies.Tunnel);
+        AddHandler(KeyDownEvent, OnFindKeyDown, RoutingStrategies.Bubble);
+    }
 
-        // Ctrl+D flips the open diff between View and Diff, wherever the focus
-        // is (it usually stays in the tree). A closed pane leaves the mode be.
-        AddHandler(KeyDownEvent, (_, e) =>
+    // In the city, Enter in the search box flies to the best match.
+    private void OnFilterBoxKeyDown(object? sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Enter && _viewModel.Analysis.IsCityView)
         {
-            if (ViewModeSwitch.IsToggleGesture(e) && _viewModel.IsDiffOpen && !_viewModel.IsFolderSummary && _viewModel.Diff.CanView)
-            {
-                _viewModel.Diff.ToggleViewModeCommand.Execute(null);
-                e.Handled = true;
-            }
-        }, RoutingStrategies.Tunnel);
+            CodeCity.FlyToBestMatch();
+            e.Handled = true;
+        }
+    }
 
-        // Ctrl+F the diff pane did not take (the pointer is not over it):
-        // the bird's-eye's file filter.
-        AddHandler(KeyDownEvent, (_, e) =>
+    // Ctrl+D flips the open diff between View and Diff, wherever the focus
+    // is (it usually stays in the tree). A closed pane leaves the mode be.
+    private void OnViewModeKeyDown(object? sender, KeyEventArgs e)
+    {
+        if (ViewModeSwitch.IsToggleGesture(e) && _viewModel.IsDiffOpen && !_viewModel.IsFolderSummary && _viewModel.Diff.CanView)
         {
-            if (e.Key == Key.F && e.KeyModifiers is KeyModifiers.Control or KeyModifiers.Meta)
-            {
-                FilterBox.Focus();
-                FilterBox.SelectAll();
-                e.Handled = true;
-            }
-        }, RoutingStrategies.Bubble);
+            _viewModel.Diff.ToggleViewModeCommand.Execute(null);
+            e.Handled = true;
+        }
+    }
+
+    // Ctrl+F the diff pane did not take (the pointer is not over it): the
+    // bird's-eye's file filter.
+    private void OnFindKeyDown(object? sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.F && e.KeyModifiers is KeyModifiers.Control or KeyModifiers.Meta)
+        {
+            FilterBox.Focus();
+            FilterBox.SelectAll();
+            e.Handled = true;
+        }
     }
 
     // A developer benchmark of the code city (BUDIFF_CITY_BENCH=<report file>,
