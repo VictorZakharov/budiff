@@ -130,11 +130,7 @@ public static class GitHistory
     public static HistoryResult Parse(string log)
     {
         var result = new HistoryResult();
-        var commitIndex = -1;
-        var author = string.Empty;
-        long when = 0;
         HistoryCommit? commit = null;
-
         foreach (var line in LineCounter.SplitLines(log))
         {
             if (line.Length == 0)
@@ -144,52 +140,55 @@ public static class GitHistory
 
             if (line[0] == Sep)
             {
-                // <sep>sha<sep>author<sep>unix time<sep>subject
-                var parts = line.Split(Sep, 5);
-                commitIndex++;
-                author = parts.Length > 2 ? parts[2] : string.Empty;
-                when = parts.Length > 3 && long.TryParse(parts[3], out var seconds) ? seconds : 0;
-                commit = new HistoryCommit
-                {
-                    Sha = parts.Length > 1 ? parts[1] : string.Empty,
-                    Author = author,
-                    When = when,
-                    Subject = parts.Length > 4 ? parts[4] : string.Empty,
-                };
-                result.Commits.Add(commit);
-                result.CommitCount = commitIndex + 1;
-                if (author.Length > 0)
-                {
-                    result.AuthorCommits[author] = result.AuthorCommits.GetValueOrDefault(author) + 1;
-                }
-
-                continue;
+                commit = ParseCommitLine(line);
+                AddCommit(result, commit);
             }
-
-            if (commitIndex < 0)
+            else if (commit is not null && TryParseNumstat(line, out var added, out var removed, out var path))
             {
-                continue;
-            }
-
-            if (!TryParseNumstat(line, out var added, out var removed, out var path))
-            {
-                continue;
-            }
-
-            commit!.Added += added;
-            commit.Removed += removed;
-            var entry = result.ForPath(path);
-            entry.Added += added;
-            entry.Removed += removed;
-            entry.Commits.Add(commitIndex);
-            entry.LastChanged = Math.Max(entry.LastChanged, when);
-            if (author.Length > 0)
-            {
-                entry.Authors.Add(author);
+                AddFileChange(result, commit, path, added, removed);
             }
         }
 
         return result;
+    }
+
+    // <sep>sha<sep>author<sep>unix time<sep>subject
+    private static HistoryCommit ParseCommitLine(string line)
+    {
+        var parts = line.Split(Sep, 5);
+        return new HistoryCommit
+        {
+            Sha = parts.Length > 1 ? parts[1] : string.Empty,
+            Author = parts.Length > 2 ? parts[2] : string.Empty,
+            When = parts.Length > 3 && long.TryParse(parts[3], out var seconds) ? seconds : 0,
+            Subject = parts.Length > 4 ? parts[4] : string.Empty,
+        };
+    }
+
+    private static void AddCommit(HistoryResult result, HistoryCommit commit)
+    {
+        result.Commits.Add(commit);
+        result.CommitCount = result.Commits.Count;
+        if (commit.Author.Length > 0)
+        {
+            result.AuthorCommits[commit.Author] = result.AuthorCommits.GetValueOrDefault(commit.Author) + 1;
+        }
+    }
+
+    // A file changed by the commit added last.
+    private static void AddFileChange(HistoryResult result, HistoryCommit commit, string path, long added, long removed)
+    {
+        commit.Added += added;
+        commit.Removed += removed;
+        var entry = result.ForPath(path);
+        entry.Added += added;
+        entry.Removed += removed;
+        entry.Commits.Add(result.Commits.Count - 1);
+        entry.LastChanged = Math.Max(entry.LastChanged, commit.When);
+        if (commit.Author.Length > 0)
+        {
+            entry.Authors.Add(commit.Author);
+        }
     }
 
     public static string ResolveRenamePath(string path)
@@ -252,7 +251,7 @@ public static class GitHistory
     {
         // Porcelain: every line gets a "<sha> <orig> <final> [count]" header;
         // author/summary tags appear only the FIRST time a commit shows up.
-        var meta = new Dictionary<string, (string Author, string Email, DateTimeOffset When, string Summary)>();
+        var meta = new Dictionary<string, BlameCommit>();
         var lines = new List<BlameLineInfo?>();
         string? sha = null;
         var finalLine = 0;
@@ -266,72 +265,84 @@ public static class GitHistory
 
             if (line[0] == '\t')
             {
+                // The line's text ends its entry.
                 if (sha is not null && finalLine >= 1)
                 {
-                    var m = meta.GetValueOrDefault(sha);
-                    while (lines.Count < finalLine)
-                    {
-                        lines.Add(null);
-                    }
-
-                    var uncommitted = IsAllZeros(sha);
-                    lines[finalLine - 1] = new BlameLineInfo(
-                        uncommitted ? "0000000" : sha[..7],
-                        uncommitted ? "Not committed yet" : m.Author,
-                        uncommitted ? string.Empty : m.Email,
-                        m.When,
-                        uncommitted ? "uncommitted changes" : m.Summary);
+                    SetBlameLine(lines, finalLine, sha, meta[sha]);
                 }
 
                 sha = null;
-                continue;
             }
-
-            var space = line.IndexOf(' ');
-            var head = space < 0 ? line : line[..space];
-            if (head.Length == 40 && IsHex(head))
+            else if (TryParseBlameHeader(line, out var headerSha, out var headerLine))
             {
-                sha = head;
-                var parts = line.Split(' ');
-                finalLine = parts.Length >= 3 && int.TryParse(parts[2], out var fl) ? fl : 0;
-                if (!meta.ContainsKey(sha))
-                {
-                    meta[sha] = (string.Empty, string.Empty, default, string.Empty);
-                }
-
-                continue;
+                (sha, finalLine) = (headerSha, headerLine);
+                meta.TryAdd(sha, new BlameCommit(string.Empty, string.Empty, default, string.Empty));
             }
-
-            if (sha is null || space < 0)
+            else if (sha is not null)
             {
-                continue;
-            }
-
-            var current = meta.GetValueOrDefault(sha);
-            if (line.StartsWith("author ", StringComparison.Ordinal))
-            {
-                meta[sha] = current with { Author = line[7..] };
-            }
-            else if (line.StartsWith("author-mail ", StringComparison.Ordinal))
-            {
-                meta[sha] = current with { Email = line[12..].Trim('<', '>') };
-            }
-            else if (line.StartsWith("author-time ", StringComparison.Ordinal) && long.TryParse(line[12..], out var time))
-            {
-                meta[sha] = current with { When = DateTimeOffset.FromUnixTimeSeconds(time) };
-            }
-            else if (line.StartsWith("author-tz ", StringComparison.Ordinal) && TryParseZone(line[10..], out var zone))
-            {
-                // After author-time: the same moment, in the author's zone.
-                meta[sha] = current with { When = current.When.ToOffset(zone) };
-            }
-            else if (line.StartsWith("summary ", StringComparison.Ordinal))
-            {
-                meta[sha] = current with { Summary = line[8..] };
+                meta[sha] = WithBlameTag(meta[sha], line);
             }
         }
 
         return lines;
+    }
+
+    private readonly record struct BlameCommit(string Author, string Email, DateTimeOffset When, string Summary);
+
+    // "<sha> <orig> <final> [count]"; line 0 when the final number is missing.
+    private static bool TryParseBlameHeader(string line, out string sha, out int finalLine)
+    {
+        var space = line.IndexOf(' ');
+        sha = space < 0 ? line : line[..space];
+        finalLine = 0;
+        if (sha.Length != 40 || !IsHex(sha))
+        {
+            return false;
+        }
+
+        var parts = line.Split(' ');
+        finalLine = parts.Length >= 3 && int.TryParse(parts[2], out var number) ? number : 0;
+        return true;
+    }
+
+    private static void SetBlameLine(List<BlameLineInfo?> lines, int finalLine, string sha, BlameCommit commit)
+    {
+        while (lines.Count < finalLine)
+        {
+            lines.Add(null);
+        }
+
+        lines[finalLine - 1] = IsAllZeros(sha)
+            ? new BlameLineInfo("0000000", "Not committed yet", string.Empty, commit.When, "uncommitted changes")
+            : new BlameLineInfo(sha[..7], commit.Author, commit.Email, commit.When, commit.Summary);
+    }
+
+    // The commit with what one of its tag lines says; unchanged for the tags
+    // blame does not show.
+    private static BlameCommit WithBlameTag(BlameCommit commit, string line)
+    {
+        if (line.StartsWith("author ", StringComparison.Ordinal))
+        {
+            return commit with { Author = line[7..] };
+        }
+
+        if (line.StartsWith("author-mail ", StringComparison.Ordinal))
+        {
+            return commit with { Email = line[12..].Trim('<', '>') };
+        }
+
+        if (line.StartsWith("author-time ", StringComparison.Ordinal) && long.TryParse(line[12..], out var time))
+        {
+            return commit with { When = DateTimeOffset.FromUnixTimeSeconds(time) };
+        }
+
+        if (line.StartsWith("author-tz ", StringComparison.Ordinal) && TryParseZone(line[10..], out var zone))
+        {
+            // After author-time: the same moment, in the author's zone.
+            return commit with { When = commit.When.ToOffset(zone) };
+        }
+
+        return line.StartsWith("summary ", StringComparison.Ordinal) ? commit with { Summary = line[8..] } : commit;
     }
 
     // "+0200" / "-0530".

@@ -291,49 +291,48 @@ public static class GitRepositoryReader
         var records = output.Split('\0');
         for (var i = 0; i < records.Length; i++)
         {
-            var record = records[i];
-            if (record.Length < 2)
+            if (records[i].Length >= 2 && ParseRecord(records, ref i) is { } entry)
             {
-                continue;
-            }
-
-            switch (record[0])
-            {
-                case '?':
-                    yield return (GitFileState.Untracked, RepoPaths.Normalize(record[2..]), null);
-                    break;
-                case 'u':
-                {
-                    var fields = record.Split(' ', 11);
-                    if (fields.Length == 11)
-                    {
-                        yield return (GitFileState.Conflicted, RepoPaths.Normalize(fields[10]), null);
-                    }
-
-                    break;
-                }
-
-                case '1':
-                case '2':
-                {
-                    var renamed = record[0] == '2';
-                    var fields = record.Split(' ', renamed ? 10 : 9);
-                    var oldPath = renamed && i + 1 < records.Length ? records[++i] : null;
-                    if (fields.Length != (renamed ? 10 : 9) || fields[2][0] == 'S')
-                    {
-                        break;
-                    }
-
-                    var state = MapStatus(fields[1]);
-                    if (state != GitFileState.None)
-                    {
-                        yield return (state, RepoPaths.Normalize(fields[^1]), oldPath is null ? null : RepoPaths.Normalize(oldPath));
-                    }
-
-                    break;
-                }
+                yield return entry;
             }
         }
+    }
+
+    // The entry at i, which moves on over a rename's second record; null for
+    // one that changes no file.
+    private static (GitFileState State, string Path, string? OldPath)? ParseRecord(string[] records, ref int i)
+    {
+        var record = records[i];
+        switch (record[0])
+        {
+            case '?':
+                return (GitFileState.Untracked, RepoPaths.Normalize(record[2..]), null);
+            case 'u':
+                var fields = record.Split(' ', 11);
+                return fields.Length == 11 ? (GitFileState.Conflicted, RepoPaths.Normalize(fields[10]), null) : null;
+            case '1':
+                return ParseChange(record, oldPath: null);
+            case '2':
+                return ParseChange(record, oldPath: i + 1 < records.Length ? records[++i] : null);
+            default:
+                return null;
+        }
+    }
+
+    // A "1 ..." or "2 ..." record; null for a submodule or no change.
+    private static (GitFileState State, string Path, string? OldPath)? ParseChange(string record, string? oldPath)
+    {
+        var count = record[0] == '2' ? 10 : 9;
+        var fields = record.Split(' ', count);
+        if (fields.Length != count || fields[2][0] == 'S')
+        {
+            return null;
+        }
+
+        var state = MapStatus(fields[1]);
+        return state == GitFileState.None
+            ? null
+            : (state, RepoPaths.Normalize(fields[^1]), oldPath is null ? null : RepoPaths.Normalize(oldPath));
     }
 
     // XY: the index's change, then the working tree's ('.' = none; a
@@ -349,8 +348,23 @@ public static class GitRepositoryReader
             : GitFileState.None;
     }
 
-    // Two commits' trees, renames detected. Without a base (the empty tree,
-    // an unknown ref) every file of the head counts as added.
+    // What differs between two commits' trees, renames detected. Without a
+    // base (the empty tree, an unknown ref) every file of the head counts as
+    // added.
+    private static IEnumerable<(GitFileState State, string Path, string? OldPath)> TreeChanges(string root, string? oldCommit, string newCommit)
+    {
+        if (oldCommit is null)
+        {
+            return GitCli.TryRun(root, out var tree, "ls-tree", "-r", "-z", "--name-only", newCommit)
+                ? tree.Split('\0', StringSplitOptions.RemoveEmptyEntries).Select(p => (GitFileState.Added, RepoPaths.Normalize(p), (string?)null))
+                : throw new InvalidOperationException("git ls-tree failed.");
+        }
+
+        return GitCli.TryRun(root, out var diff, "diff", "--name-status", "-z", "-M", "--no-color", "--no-ext-diff", oldCommit, newCommit)
+            ? ParseNameStatus(diff)
+            : throw new InvalidOperationException("git diff failed.");
+    }
+
     private static List<ChangedFile> ListTreeChanges(GitObjects git, GitRepositoryScope scope, DiffTarget target)
     {
         var files = new List<ChangedFile>();
@@ -361,27 +375,7 @@ public static class GitRepositoryReader
             return files;
         }
 
-        IEnumerable<(GitFileState State, string Path, string? OldPath)> changes;
-        if (oldCommit is null)
-        {
-            if (!GitCli.TryRun(scope.RepositoryRoot, out var tree, "ls-tree", "-r", "-z", "--name-only", newCommit))
-            {
-                throw new InvalidOperationException("git ls-tree failed.");
-            }
-
-            changes = tree.Split('\0', StringSplitOptions.RemoveEmptyEntries).Select(p => (GitFileState.Added, RepoPaths.Normalize(p), (string?)null));
-        }
-        else
-        {
-            if (!GitCli.TryRun(scope.RepositoryRoot, out var diff, "diff", "--name-status", "-z", "-M", "--no-color", "--no-ext-diff", oldCommit, newCommit))
-            {
-                throw new InvalidOperationException("git diff failed.");
-            }
-
-            changes = ParseNameStatus(diff);
-        }
-
-        var inScope = changes.Where(c => InScope(scope, c.Path)).ToList();
+        var inScope = TreeChanges(scope.RepositoryRoot, oldCommit, newCommit).Where(c => InScope(scope, c.Path)).ToList();
         var oldBlobs = git.ReadBlobs(oldCommit, inScope.Select(c => c.OldPath ?? c.Path).ToList());
         var newBlobs = git.ReadBlobs(newCommit, inScope.Select(c => c.Path).ToList());
         for (var i = 0; i < inScope.Count; i++)

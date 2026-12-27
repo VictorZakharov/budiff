@@ -161,20 +161,7 @@ internal static class GitHubRemote
             return null;
         }
 
-        string host, path;
-        var text = url.Trim();
-        if (Uri.TryCreate(text, UriKind.Absolute, out var uri) && uri.Scheme is "https" or "http" or "ssh" or "git")
-        {
-            host = uri.Host;
-            path = uri.AbsolutePath;
-        }
-        else if (text.IndexOf(':') is var colon and > 0 && !text.Contains("://", StringComparison.Ordinal))
-        {
-            var at = text.LastIndexOf('@', colon);
-            host = text[(at + 1)..colon];
-            path = text[(colon + 1)..];
-        }
-        else
+        if (SplitUrl(url.Trim()) is not var (host, path))
         {
             return null;
         }
@@ -193,6 +180,22 @@ internal static class GitHubRemote
 
         var name = parts[1].EndsWith(".git", StringComparison.OrdinalIgnoreCase) ? parts[1][..^4] : parts[1];
         return name.Length > 0 ? parts[0] + "/" + name : null;
+    }
+
+    private static (string Host, string Path)? SplitUrl(string url)
+    {
+        if (Uri.TryCreate(url, UriKind.Absolute, out var uri) && uri.Scheme is "https" or "http" or "ssh" or "git")
+        {
+            return (uri.Host, uri.AbsolutePath);
+        }
+
+        if (url.IndexOf(':') is var colon and > 0 && !url.Contains("://", StringComparison.Ordinal))
+        {
+            var at = url.LastIndexOf('@', colon);
+            return (url[(at + 1)..colon], url[(colon + 1)..]);
+        }
+
+        return null;
     }
 }
 
@@ -402,59 +405,23 @@ public static class PullRequestSearch
     public static IReadOnlyList<RepoPerson> ParsePeople(string json)
     {
         using var doc = JsonDocument.Parse(json);
-        if (!doc.RootElement.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Object
-            || !data.TryGetProperty("repository", out var repository) || repository.ValueKind != JsonValueKind.Object)
+        if (!doc.RootElement.TryGetProperty("data", out var data) || ObjectIn(data, "repository") is not { } repository)
         {
             throw new PullRequestSourceException("GitHub did not list this repository's people.");
         }
 
-        var commitEmails = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        var authors = new Dictionary<string, RepoPerson>(StringComparer.OrdinalIgnoreCase);
-        if (repository.TryGetProperty("defaultBranchRef", out var branch) && branch.ValueKind == JsonValueKind.Object
-            && branch.TryGetProperty("target", out var target) && target.ValueKind == JsonValueKind.Object
-            && target.TryGetProperty("history", out var history) && history.ValueKind == JsonValueKind.Object
-            && history.TryGetProperty("nodes", out var commits) && commits.ValueKind == JsonValueKind.Array)
-        {
-            foreach (var commit in commits.EnumerateArray())
-            {
-                if (commit.ValueKind != JsonValueKind.Object
-                    || !commit.TryGetProperty("author", out var author) || author.ValueKind != JsonValueKind.Object
-                    || !author.TryGetProperty("user", out var user) || user.ValueKind != JsonValueKind.Object
-                    || String(user, "login") is not { Length: > 0 } login)
-                {
-                    continue;
-                }
-
-                var email = Email(String(author, "email"));
-                if (email is not null)
-                {
-                    commitEmails.TryAdd(login, email);
-                }
-
-                var name = String(user, "name") is { Length: > 0 } profile ? profile : String(author, "name");
-                var avatar = String(user, "avatarUrl");
-                authors.TryAdd(login, new RepoPerson(login, name.Length > 0 ? name : null, email, avatar.Length > 0 ? avatar : null));
-            }
-        }
-
+        var (authors, commitEmails) = CommitAuthors(repository);
+        var users = ArrayIn(ObjectIn(repository, "mentionableUsers"), "nodes");
         var people = new Dictionary<string, RepoPerson>(StringComparer.OrdinalIgnoreCase);
-        var listed = repository.TryGetProperty("mentionableUsers", out var mentionable) && mentionable.ValueKind == JsonValueKind.Object
-            && mentionable.TryGetProperty("nodes", out var nodes) && nodes.ValueKind == JsonValueKind.Array;
-        if (listed)
+        foreach (var node in Items(users))
         {
-            foreach (var node in mentionable.GetProperty("nodes").EnumerateArray())
+            if (node.ValueKind == JsonValueKind.Object && String(node, "login") is { Length: > 0 } login)
             {
-                var login = node.ValueKind == JsonValueKind.Object ? String(node, "login") : string.Empty;
-                if (login.Length > 0)
-                {
-                    var name = String(node, "name");
-                    var avatar = String(node, "avatarUrl");
-                    people[login] = new RepoPerson(
-                        login,
-                        name.Length > 0 ? name : null,
-                        Email(String(node, "email")) ?? commitEmails.GetValueOrDefault(login),
-                        avatar.Length > 0 ? avatar : null);
-                }
+                people[login] = new RepoPerson(
+                    login,
+                    NullIfEmpty(String(node, "name")),
+                    Email(String(node, "email")) ?? commitEmails.GetValueOrDefault(login),
+                    NullIfEmpty(String(node, "avatarUrl")));
             }
         }
 
@@ -463,13 +430,56 @@ public static class PullRequestSearch
             people.TryAdd(login, author);
         }
 
-        if (!listed && people.Count == 0)
+        if (users is null && people.Count == 0)
         {
             throw new PullRequestSourceException("GitHub did not list this repository's people.");
         }
 
         return people.Values.OrderBy(p => p.Name ?? p.Login, StringComparer.OrdinalIgnoreCase).ToList();
     }
+
+    // The default branch's recent commit authors by login, and the newest
+    // address each committed with; empty when the answer lacks the history.
+    private static (Dictionary<string, RepoPerson> Authors, Dictionary<string, string> Emails) CommitAuthors(JsonElement repository)
+    {
+        var authors = new Dictionary<string, RepoPerson>(StringComparer.OrdinalIgnoreCase);
+        var emails = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var history = ObjectIn(ObjectIn(ObjectIn(repository, "defaultBranchRef"), "target"), "history");
+        foreach (var commit in Items(ArrayIn(history, "nodes")))
+        {
+            if (ObjectIn(commit, "author") is not { } author
+                || ObjectIn(author, "user") is not { } user
+                || String(user, "login") is not { Length: > 0 } login)
+            {
+                continue;
+            }
+
+            var email = Email(String(author, "email"));
+            if (email is not null)
+            {
+                emails.TryAdd(login, email);
+            }
+
+            var name = NullIfEmpty(String(user, "name")) ?? NullIfEmpty(String(author, "name"));
+            authors.TryAdd(login, new RepoPerson(login, name, email, NullIfEmpty(String(user, "avatarUrl"))));
+        }
+
+        return (authors, emails);
+    }
+
+    // The object (or array) under a name; null when the node is no object or
+    // holds something else there.
+    private static JsonElement? ObjectIn(JsonElement? node, string name) => ChildOf(node, name, JsonValueKind.Object);
+
+    private static JsonElement? ArrayIn(JsonElement? node, string name) => ChildOf(node, name, JsonValueKind.Array);
+
+    private static JsonElement? ChildOf(JsonElement? node, string name, JsonValueKind kind)
+        => node is { ValueKind: JsonValueKind.Object } parent && parent.TryGetProperty(name, out var child) && child.ValueKind == kind ? child : null;
+
+    private static IEnumerable<JsonElement> Items(JsonElement? array)
+        => array is { } items ? items.EnumerateArray() : Enumerable.Empty<JsonElement>();
+
+    private static string? NullIfEmpty(string text) => text.Length > 0 ? text : null;
 
     // An address worth showing: not empty, not GitHub's noreply stand-in.
     private static string? Email(string text)

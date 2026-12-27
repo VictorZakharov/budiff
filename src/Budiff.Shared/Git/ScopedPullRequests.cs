@@ -88,38 +88,8 @@ public sealed class ScopedPullRequestSearch
         while (phase < phases.Count && items.Count == 0 && budget-- > 0)
         {
             ct.ThrowIfCancellationRequested();
-            string? next;
-            if (phases[phase] is { } scan)
-            {
-                var page = _api.Search(scan, inner, ScanPageSize, ct);
-                foreach (var pr in Touching(page.Items, ct).Where(pr => seen.Add(pr.Number)))
-                {
-                    items.Add(pr);
-                }
-
-                next = page.HasNextPage ? page.EndCursor : null;
-            }
-            else
-            {
-                var commits = History(ct);
-                var start = inner is null ? 0 : int.Parse(inner, CultureInfo.InvariantCulture);
-                var slice = commits.Skip(start).Take(HistorySlice).ToList();
-                var pulls = PullRequestsOf(slice, ct);
-                foreach (var sha in slice)
-                {
-                    foreach (var pr in pulls.GetValueOrDefault(sha) ?? Array.Empty<PullRequestInfo>())
-                    {
-                        if (pr.State == "MERGED" && seen.Add(pr.Number))
-                        {
-                            items.Add(pr);
-                        }
-                    }
-                }
-
-                var end = start + slice.Count;
-                next = end < commits.Count ? end.ToString(CultureInfo.InvariantCulture) : null;
-            }
-
+            var (found, next) = phases[phase] is { } scan ? ScanPage(scan, inner, ct) : HistoryPage(inner, ct);
+            items.AddRange(found.Where(pr => seen.Add(pr.Number)));
             if (next is null)
             {
                 phase++;
@@ -133,6 +103,28 @@ public sealed class ScopedPullRequestSearch
 
         var more = phase < phases.Count;
         return new PullRequestPage(items, more ? $"{phase}:{inner}" : null, more, TotalCount: -1);
+    }
+
+    // One page of a GitHub search, less the PRs that leave the folder alone,
+    // and the cursor of the next (null: that was the last).
+    private (IEnumerable<PullRequestInfo> Items, string? Next) ScanPage(PullRequestQuery scan, string? cursor, CancellationToken ct)
+    {
+        var page = _api.Search(scan, cursor, ScanPageSize, ct);
+        return (Touching(page.Items, ct), page.HasNextPage ? page.EndCursor : null);
+    }
+
+    // The merged PRs of the folder's next commits, from the one at cursor.
+    private (IEnumerable<PullRequestInfo> Items, string? Next) HistoryPage(string? cursor, CancellationToken ct)
+    {
+        var commits = History(ct);
+        var start = cursor is null ? 0 : int.Parse(cursor, CultureInfo.InvariantCulture);
+        var slice = commits.Skip(start).Take(HistorySlice).ToList();
+        var pulls = PullRequestsOf(slice, ct);
+        var merged = slice
+            .SelectMany(sha => pulls.GetValueOrDefault(sha) ?? Array.Empty<PullRequestInfo>())
+            .Where(pr => pr.State == "MERGED");
+        var end = start + slice.Count;
+        return (merged, end < commits.Count ? end.ToString(CultureInfo.InvariantCulture) : null);
     }
 
     internal bool InScope(string path)
