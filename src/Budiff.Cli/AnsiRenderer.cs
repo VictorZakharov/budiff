@@ -80,16 +80,7 @@ internal static class AnsiRenderer
         }
 
         output.WriteLine(Muted($"period: {periodText}"));
-
-        var summary = $"{root.FileCount:N0} files - {root.Lines.Total:N0} lines ({root.Lines.Code:N0} code / {root.Lines.Blank:N0} blank / {root.Lines.Comment:N0} comment)";
-        if (snapshot.History is not null)
-        {
-            var commitsWord = root.CommitCount == 1 ? "commit" : "commits";
-            var authorsWord = root.AuthorCount == 1 ? "author" : "authors";
-            summary += $" - {AddTint("+" + root.Added.ToString("N0"))} / {RemTint("-" + root.Removed.ToString("N0"))} - {root.CommitCount:N0} {commitsWord}, {root.AuthorCount:N0} {authorsWord}";
-        }
-
-        output.WriteLine(summary);
+        output.WriteLine(AnalysisSummary(root, withHistory: snapshot.History is not null));
         if (snapshot.Scan.Truncated)
         {
             output.WriteLine(Muted("file list capped"));
@@ -109,30 +100,45 @@ internal static class AnsiRenderer
             Blue("authors".PadLeft(8))));
         foreach (var row in AnalysisNode.Flatten(root.Children).Take(200))
         {
-            var name = row.Depth == 0 ? row.Node.Name : new string(' ', Math.Min(20, row.Depth * 2)) + row.Node.Name;
-            output.Write(AnsiText.TruncatePlain(name, 42).PadRight(42));
-            output.Write(" ");
-            output.Write((row.Node.IsBinary ? "binary" : row.Node.Lines.Total.ToString("N0")).PadLeft(8));
-            output.Write(" ");
-            output.Write((row.Node.IsBinary ? string.Empty : row.Node.Lines.Code.ToString("N0")).PadLeft(8));
-            output.Write(" ");
-            output.Write(BlankTint((row.Node.IsBinary ? string.Empty : row.Node.Lines.Blank.ToString("N0")).PadLeft(7)));
-            output.Write(" ");
-            output.Write(CommentTint((row.Node.IsBinary ? string.Empty : row.Node.Lines.Comment.ToString("N0")).PadLeft(8)));
-            output.Write(" ");
-            output.Write(Muted((row.Node.IsFile ? string.Empty : row.Node.FileCount.ToString("N0")).PadLeft(6)));
-            output.Write(" ");
-            output.Write(AddTint((snapshot.History is not null && row.Node.Added > 0 ? "+" + row.Node.Added.ToString("N0") : string.Empty).PadLeft(8)));
-            output.Write(" ");
-            output.Write(RemTint((snapshot.History is not null && row.Node.Removed > 0 ? "-" + row.Node.Removed.ToString("N0") : string.Empty).PadLeft(8)));
-            output.Write(" ");
-            output.Write(Muted((snapshot.History is not null && row.Node.CommitCount > 0 ? row.Node.CommitCount.ToString("N0") : string.Empty).PadLeft(8)));
-            output.Write(" ");
-            output.WriteLine(Muted((snapshot.History is not null && row.Node.AuthorCount > 0 ? row.Node.AuthorCount.ToString("N0") : string.Empty).PadLeft(8)));
+            output.WriteLine(AnalysisRow(row.Node, row.Depth, withHistory: snapshot.History is not null));
         }
 
         output.WriteLine();
         output.WriteLine(Dim("Run `budiff <file>` to print the side-by-side diff."));
+    }
+
+    private static string AnalysisSummary(AnalysisNode root, bool withHistory)
+    {
+        var summary = $"{root.FileCount:N0} files - {root.Lines.Total:N0} lines ({root.Lines.Code:N0} code / {root.Lines.Blank:N0} blank / {root.Lines.Comment:N0} comment)";
+        if (!withHistory)
+        {
+            return summary;
+        }
+
+        var commitsWord = root.CommitCount == 1 ? "commit" : "commits";
+        var authorsWord = root.AuthorCount == 1 ? "author" : "authors";
+        return summary + $" - {AddTint("+" + root.Added.ToString("N0"))} / {RemTint("-" + root.Removed.ToString("N0"))} - {root.CommitCount:N0} {commitsWord}, {root.AuthorCount:N0} {authorsWord}";
+    }
+
+    // One line of the bird's-eye table. A binary file has no line counts, a
+    // file no file count, and a zero history column stays empty.
+    private static string AnalysisRow(AnalysisNode node, int depth, bool withHistory)
+    {
+        string LineCount(long count) => node.IsBinary ? string.Empty : count.ToString("N0");
+        string Change(long count, string sign) => withHistory && count > 0 ? sign + count.ToString("N0") : string.Empty;
+
+        var name = depth == 0 ? node.Name : new string(' ', Math.Min(20, depth * 2)) + node.Name;
+        return string.Join(" ",
+            AnsiText.TruncatePlain(name, 42).PadRight(42),
+            (node.IsBinary ? "binary" : node.Lines.Total.ToString("N0")).PadLeft(8),
+            LineCount(node.Lines.Code).PadLeft(8),
+            BlankTint(LineCount(node.Lines.Blank).PadLeft(7)),
+            CommentTint(LineCount(node.Lines.Comment).PadLeft(8)),
+            Muted((node.IsFile ? string.Empty : node.FileCount.ToString("N0")).PadLeft(6)),
+            AddTint(Change(node.Added, "+").PadLeft(8)),
+            RemTint(Change(node.Removed, "-").PadLeft(8)),
+            Muted(Change(node.CommitCount, string.Empty).PadLeft(8)),
+            Muted(Change(node.AuthorCount, string.Empty).PadLeft(8)));
     }
 
     public static void RenderDiff(ChangedFile file, DiffResult diff, TextWriter output)
@@ -146,29 +152,7 @@ internal static class AnsiRenderer
             return;
         }
 
-        // Pre-tokenize every row per side so the grammar state threads correctly
-        // through rows the collapse below hides.
-        var session = UseColor ? TerminalSyntax.CreateSession(Path.GetExtension(file.Path), rows.Count) : null;
-        List<SyntaxChunk>?[]? oldRuns = null;
-        List<SyntaxChunk>?[]? newRuns = null;
-        if (session is not null)
-        {
-            oldRuns = new List<SyntaxChunk>?[rows.Count];
-            newRuns = new List<SyntaxChunk>?[rows.Count];
-            for (var i = 0; i < rows.Count; i++)
-            {
-                if (rows[i].OldText is { } oldText)
-                {
-                    oldRuns[i] = session.Highlight(oldText, oldSide: true);
-                }
-
-                if (rows[i].NewText is { } newText)
-                {
-                    newRuns[i] = session.Highlight(newText, oldSide: false);
-                }
-            }
-        }
-
+        var runs = UseColor ? HighlightSides(rows, Path.GetExtension(file.Path)) : null;
         var width = Math.Max(96, ConsoleWidthOrDefault());
         var pane = Math.Max(32, (width - 7) / 2);
         foreach (var item in CollapseRows(rows))
@@ -181,23 +165,45 @@ internal static class AnsiRenderer
 
             var row = item.Row!;
             var inline = row.Kind == DiffKind.Modified ? InlineDiff.Compute(row.OldText, row.NewText) : null;
-            string oldSide;
-            string newSide;
-            if (session is not null)
+            output.Write(Side(row, item.Index, inline, oldSide: true));
+            output.Write(Dim(" | "));
+            output.WriteLine(Side(row, item.Index, inline, oldSide: false));
+        }
+
+        string Side(DiffRow row, int index, InlineDiffPair? inline, bool oldSide)
+        {
+            var (lineNo, text, segments) = oldSide ? (row.OldNo, row.OldText, inline?.Old) : (row.NewNo, row.NewText, inline?.New);
+            return runs is var (oldRuns, newRuns)
+                ? ComposeSide(lineNo, text, (oldSide ? oldRuns : newRuns)[index], segments, pane, row.Kind, oldSide)
+                : FormatSide(lineNo, text, pane, row.Kind, oldSide, segments);
+        }
+    }
+
+    // Every row's syntax runs per side, so the grammar state threads correctly
+    // through rows the collapse hides. Null when the file type has no grammar.
+    private static (List<SyntaxChunk>?[] Old, List<SyntaxChunk>?[] New)? HighlightSides(IReadOnlyList<DiffRow> rows, string extension)
+    {
+        if (TerminalSyntax.CreateSession(extension, rows.Count) is not { } session)
+        {
+            return null;
+        }
+
+        var oldRuns = new List<SyntaxChunk>?[rows.Count];
+        var newRuns = new List<SyntaxChunk>?[rows.Count];
+        for (var i = 0; i < rows.Count; i++)
+        {
+            if (rows[i].OldText is { } oldText)
             {
-                oldSide = ComposeSide(row.OldNo, row.OldText, oldRuns![item.Index], inline?.Old, pane, row.Kind, oldSide: true);
-                newSide = ComposeSide(row.NewNo, row.NewText, newRuns![item.Index], inline?.New, pane, row.Kind, oldSide: false);
-            }
-            else
-            {
-                oldSide = FormatSide(row.OldNo, row.OldText, pane, row.Kind, oldSide: true, inline?.Old);
-                newSide = FormatSide(row.NewNo, row.NewText, pane, row.Kind, oldSide: false, inline?.New);
+                oldRuns[i] = session.Highlight(oldText, oldSide: true);
             }
 
-            output.Write(oldSide);
-            output.Write(Dim(" | "));
-            output.WriteLine(newSide);
+            if (rows[i].NewText is { } newText)
+            {
+                newRuns[i] = session.Highlight(newText, oldSide: false);
+            }
         }
+
+        return (oldRuns, newRuns);
     }
 
     // Renders one diff pane with syntax-colored foregrounds, a background tint for
@@ -220,31 +226,56 @@ internal static class AnsiRenderer
             return prefix + new string(' ', contentWidth);
         }
 
-        var bg = kind switch
-        {
-            DiffKind.Added when !oldSide => BgAdded,
-            DiffKind.Removed when oldSide => BgRemoved,
-            DiffKind.Modified => oldSide ? BgRemoved : BgAdded,
-            _ => null,
-        };
-        var strongBg = kind == DiffKind.Modified ? (oldSide ? BgRemovedStrong : BgAddedStrong) : null;
-
         var total = 0;
         foreach (var chunk in runs)
         {
             total += AnsiText.ExpandedLength(chunk.Text);
         }
 
-        var budget = total <= contentWidth ? int.MaxValue : contentWidth - 1;
+        var bg = LineBackground(kind, oldSide);
         var builder = new System.Text.StringBuilder();
-        builder.Append(prefix);
-        if (bg is not null)
+        builder.Append(prefix).Append(bg);
+
+        var budget = total <= contentWidth ? int.MaxValue : contentWidth - 1;
+        var visible = AppendChunks(builder, MergeChunks(runs, inline), budget, bg, StrongBackground(kind, oldSide));
+        if (total > contentWidth)
         {
-            builder.Append(bg);
+            builder.Append(DefaultFg).Append('>');
+            visible += 1;
         }
 
+        if (visible < contentWidth)
+        {
+            builder.Append(new string(' ', contentWidth - visible));
+        }
+
+        builder.Append(Reset);
+        return builder.ToString();
+    }
+
+    private static string? LineBackground(DiffKind kind, bool oldSide) => kind switch
+    {
+        DiffKind.Added when !oldSide => BgAdded,
+        DiffKind.Removed when oldSide => BgRemoved,
+        DiffKind.Modified => oldSide ? BgRemoved : BgAdded,
+        _ => null,
+    };
+
+    private static string? StrongBackground(DiffKind kind, bool oldSide)
+        => kind != DiffKind.Modified ? null : oldSide ? BgRemovedStrong : BgAddedStrong;
+
+    // Writes the chunks, tabs expanded, until budget columns are used; strong
+    // ones on strongBg (when the line has one), going back to bg after each.
+    // Returns the columns used.
+    private static int AppendChunks(
+        System.Text.StringBuilder builder,
+        IEnumerable<(string Text, string? Fg, bool Strong)> chunks,
+        int budget,
+        string? bg,
+        string? strongBg)
+    {
         var visible = 0;
-        foreach (var (chunkText, fg, strong) in MergeChunks(runs, inline))
+        foreach (var (chunkText, fg, strong) in chunks)
         {
             if (visible >= budget)
             {
@@ -262,15 +293,9 @@ internal static class AnsiRenderer
                 expanded = expanded[..(budget - visible)];
             }
 
-            var useStrong = strong && strongBg is not null && bg is not null;
-            if (useStrong)
-            {
-                builder.Append(strongBg);
-            }
-
-            builder.Append(fg ?? DefaultFg);
-            builder.Append(expanded);
-            if (useStrong)
+            var highlight = strong ? strongBg : null;
+            builder.Append(highlight).Append(fg ?? DefaultFg).Append(expanded);
+            if (highlight is not null)
             {
                 builder.Append(bg);
             }
@@ -278,19 +303,7 @@ internal static class AnsiRenderer
             visible += expanded.Length;
         }
 
-        if (total > contentWidth)
-        {
-            builder.Append(DefaultFg).Append('>');
-            visible += 1;
-        }
-
-        if (visible < contentWidth)
-        {
-            builder.Append(new string(' ', contentWidth - visible));
-        }
-
-        builder.Append(Reset);
-        return builder.ToString();
+        return visible;
     }
 
     // Splits the syntax runs at the inline-diff segment boundaries so intra-line
@@ -412,52 +425,11 @@ internal static class AnsiRenderer
     internal static IEnumerable<(DiffRow? Row, string? GapText, int Index)> CollapseRows(IReadOnlyList<DiffRow> rows)
     {
         const int context = 3;
-        var i = 0;
-        while (i < rows.Count)
+        foreach (var item in DiffRowCollapser.Build(rows, collapseUnchanged: true, context, Array.Empty<int>()))
         {
-            if (rows[i].Kind != DiffKind.Unchanged)
-            {
-                yield return (rows[i], null, i);
-                i++;
-                continue;
-            }
-
-            var j = i;
-            while (j < rows.Count && rows[j].Kind == DiffKind.Unchanged)
-            {
-                j++;
-            }
-
-            var len = j - i;
-            if (len <= (context * 2) + 1)
-            {
-                for (var k = i; k < j; k++)
-                {
-                    yield return (rows[k], null, k);
-                }
-            }
-            else
-            {
-                var lead = i == 0 ? 0 : context;
-                var trail = j == rows.Count ? 0 : context;
-                for (var k = i; k < i + lead; k++)
-                {
-                    yield return (rows[k], null, k);
-                }
-
-                var hidden = len - lead - trail;
-                if (hidden > 0)
-                {
-                    yield return (null, $"... {hidden} unchanged line{(hidden == 1 ? string.Empty : "s")} ...", -1);
-                }
-
-                for (var k = j - trail; k < j; k++)
-                {
-                    yield return (rows[k], null, k);
-                }
-            }
-
-            i = j;
+            yield return item.IsGap
+                ? (null, $"... {item.Hidden} unchanged line{(item.Hidden == 1 ? string.Empty : "s")} ...", -1)
+                : (rows[item.Index], null, item.Index);
         }
     }
 
