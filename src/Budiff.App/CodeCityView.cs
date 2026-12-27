@@ -1047,36 +1047,59 @@ internal sealed class CodeCityView : Control, global::Avalonia.Rendering.ICustom
         }
 
         UpdateCamera();
-        var key = (_target, _distance, _yaw, _pitch, bounds.Size, Model, _matches);
         if (gpu && !_gpuGeometryFresh)
         {
             PushGpuGeometry(model);
         }
 
-        if (_faces is null || key != _sceneKey)
+        var faces = CurrentFaces(model, bounds.Size, gpu);
+        if (!gpu)
         {
-            var redraw = System.Diagnostics.Stopwatch.StartNew();
-            _hud.Labels = 0;
-            _hud.OrderMs = 0;
-            _hud.Pairs = 0;
-            _faces = gpu ? EmptyFaces : BuildFaces(model);
-            _hud.Faces = gpu ? _gpuBlocks.Count * 10 + 2 : _faces.Count;
-            _gpu?.RequestNextFrameRendering();
-            _hud.RedrawMs = redraw.Elapsed.TotalMilliseconds;
-            _hud.Redraws++;
-            _sceneKey = key;
+            context.Custom(new FacesDrawOperation(bounds, faces));
+        }
+
+        DrawOverlays(context, model, bounds, gpu);
+
+        _hud.Frame(frameClock.Elapsed.TotalMilliseconds);
+        if (ShowFps)
+        {
+            _hud.Draw(context, bounds, UsesGpu ? "GPU" : "CPU");
         }
         else
         {
+            _hud.Hide();
+        }
+    }
+
+    // The faces kept from an earlier frame, or new ones when what they show
+    // changed.
+    private FaceBatch CurrentFaces(CityModel model, Size size, bool gpu)
+    {
+        var key = (_target, _distance, _yaw, _pitch, size, Model, _matches);
+        if (_faces is { } kept && key == _sceneKey)
+        {
             _hud.CachedFrames++;
+            return kept;
         }
 
-        if (!gpu)
-        {
-            context.Custom(new FacesDrawOperation(bounds, _faces));
-        }
-        // The overlays are drawn straight into the frame: recording them into
-        // a fresh DrawingGroup each frame cost ~250 KB of garbage a frame.
+        var redraw = System.Diagnostics.Stopwatch.StartNew();
+        _hud.Labels = 0;
+        _hud.OrderMs = 0;
+        _hud.Pairs = 0;
+        _faces = gpu ? EmptyFaces : BuildFaces(model);
+        _hud.Faces = gpu ? _gpuBlocks.Count * 10 + 2 : _faces.Count;
+        _gpu?.RequestNextFrameRendering();
+        _hud.RedrawMs = redraw.Elapsed.TotalMilliseconds;
+        _hud.Redraws++;
+        _sceneKey = key;
+        return _faces;
+    }
+
+    // What goes over the city: outlines, labels, legend, highlights and card.
+    // They are drawn straight into the frame: recording them into a fresh
+    // DrawingGroup each frame cost ~250 KB of garbage a frame.
+    private void DrawOverlays(DrawingContext context, CityModel model, Rect bounds, bool gpu)
+    {
         if (gpu && _matches is { Count: <= 300 } matches)
         {
             foreach (var match in matches)
@@ -1104,16 +1127,6 @@ internal sealed class CodeCityView : Control, global::Avalonia.Rendering.ICustom
             {
                 DrawCard(context, hover, pointer, bounds);
             }
-        }
-
-        _hud.Frame(frameClock.Elapsed.TotalMilliseconds);
-        if (ShowFps)
-        {
-            _hud.Draw(context, bounds, UsesGpu ? "GPU" : "CPU");
-        }
-        else
-        {
-            _hud.Hide();
         }
     }
 
@@ -1466,61 +1479,70 @@ internal sealed class CodeCityView : Control, global::Avalonia.Rendering.ICustom
         {
             foreach (var match in matches.OrderBy(m => m.HotspotRank == 0 ? int.MaxValue : m.HotspotRank))
             {
-                var f = match.Footprint;
-                if (Project(new Vector3((float)(f.X + f.Width / 2), (float)match.Top, (float)(f.Y + f.Height / 2))) is not { } top)
-                {
-                    continue;
-                }
-
-                var tag = Text(match.Name, 12, TextBrush, bold: true);
-                var box = new Rect(top.X - tag.Width / 2 - 6, top.Y - tag.Height - 12, tag.Width + 12, tag.Height + 4);
-                if (Place(box))
-                {
-                    context.DrawRectangle(CardBrush, MatchPen, box, 3, 3);
-                    context.DrawText(tag, box.TopLeft + new Point(6, 2));
-                }
+                DrawNameTag(context, match);
             }
         }
 
         // Map-style labels: on top of everything in a dark pill, so orbiting
-        // never hides them behind a building. A pill sits just inside the
-        // district's own front edge, like a street sign at its kerb: at the
-        // centre of a big district it landed among its sub-folders and seemed
-        // to name one of them. Top-level folders always get one; deeper ones
-        // when their plinth is big enough on screen. Bigger districts win a
-        // clash, so the choice stays steady while the camera moves.
+        // never hides them behind a building. Top-level folders always get
+        // one; deeper ones when their plinth is big enough on screen. Bigger
+        // districts win a clash, so the choice stays steady while the camera
+        // moves.
         var view = new Rect(Bounds.Size);
         foreach (var district in _labelCandidates)
         {
-            var f = district.Footprint;
-            var y = (float)district.Top;
-            if (Project(new Vector3((float)f.X, y, (float)f.Y)) is not { } c0
-                || Project(new Vector3((float)(f.X + f.Width), y, (float)f.Y)) is not { } c1
-                || Project(new Vector3((float)(f.X + f.Width), y, (float)(f.Y + f.Height))) is not { } c2
-                || Project(new Vector3((float)f.X, y, (float)(f.Y + f.Height))) is not { } c3)
-            {
-                continue;
-            }
+            DrawDistrictLabel(context, district, view);
+        }
+    }
 
-            if (district.Level > 0 && Distance(c0, c2) < 120 * district.Level)
-            {
-                continue;
-            }
+    private void DrawNameTag(DrawingContext context, CityBlock match)
+    {
+        var f = match.Footprint;
+        if (Project(new Vector3((float)(f.X + f.Width / 2), (float)match.Top, (float)(f.Y + f.Height / 2))) is not { } top)
+        {
+            return;
+        }
 
-            var top = district.Level == 0;
-            var text = Text(district.Name, top ? 12.5 : 11, top ? TextBrush : LabelBrush, top);
-            var center = new Point((c0.X + c1.X + c2.X + c3.X) / 4, (c0.Y + c1.Y + c2.Y + c3.Y) / 4);
-            if (EdgeAnchor(c0, c1, c2, c3, center, view.Deflate(text.Width / 2 + 8), text.Height / 2 + 5) is not { } at)
-            {
-                continue;
-            }
+        var tag = Text(match.Name, 12, TextBrush, bold: true);
+        var box = new Rect(top.X - tag.Width / 2 - 6, top.Y - tag.Height - 12, tag.Width + 12, tag.Height + 4);
+        if (Place(box))
+        {
+            context.DrawRectangle(CardBrush, MatchPen, box, 3, 3);
+            context.DrawText(tag, box.TopLeft + new Point(6, 2));
+        }
+    }
 
-            var pill = new Rect(at.X - text.Width / 2 - 6, at.Y - text.Height / 2 - 2, text.Width + 12, text.Height + 4);
-            if (!Place(pill))
-            {
-                continue;
-            }
+    // A pill just inside the district's own front edge, like a street sign at
+    // its kerb: at the centre of a big district it landed among its
+    // sub-folders and seemed to name one of them.
+    private void DrawDistrictLabel(DrawingContext context, CityBlock district, Rect view)
+    {
+        var f = district.Footprint;
+        var y = (float)district.Top;
+        if (Project(new Vector3((float)f.X, y, (float)f.Y)) is not { } c0
+            || Project(new Vector3((float)(f.X + f.Width), y, (float)f.Y)) is not { } c1
+            || Project(new Vector3((float)(f.X + f.Width), y, (float)(f.Y + f.Height))) is not { } c2
+            || Project(new Vector3((float)f.X, y, (float)(f.Y + f.Height))) is not { } c3)
+        {
+            return;
+        }
 
+        if (district.Level > 0 && Distance(c0, c2) < 120 * district.Level)
+        {
+            return;
+        }
+
+        var top = district.Level == 0;
+        var text = Text(district.Name, top ? 12.5 : 11, top ? TextBrush : LabelBrush, top);
+        var center = new Point((c0.X + c1.X + c2.X + c3.X) / 4, (c0.Y + c1.Y + c2.Y + c3.Y) / 4);
+        if (EdgeAnchor(c0, c1, c2, c3, center, view.Deflate(text.Width / 2 + 8), text.Height / 2 + 5) is not { } at)
+        {
+            return;
+        }
+
+        var pill = new Rect(at.X - text.Width / 2 - 6, at.Y - text.Height / 2 - 2, text.Width + 12, text.Height + 4);
+        if (Place(pill))
+        {
             context.DrawRectangle(LabelPillBrush, top ? LabelPillPen : null, pill, 4, 4);
             context.DrawText(text, pill.TopLeft + new Point(6, 2));
             _hud.Labels++;
@@ -1607,36 +1629,43 @@ internal sealed class CodeCityView : Control, global::Avalonia.Rendering.ICustom
 
         if (ramp is not null)
         {
-            var bar = new Rect(panel.X + 10, panel.Y + 28, 120, 10);
-            var stops = new GradientStops();
-            for (var i = 0; i < ramp.Length; i++)
-            {
-                stops.Add(new GradientStop(ramp[i], (double)i / (ramp.Length - 1)));
-            }
-
-            context.DrawRectangle(new LinearGradientBrush
-            {
-                StartPoint = new RelativePoint(0, 0, RelativeUnit.Relative),
-                EndPoint = new RelativePoint(1, 0, RelativeUnit.Relative),
-                GradientStops = stops,
-            }, null, bar, 2, 2);
-            context.DrawText(Text(low, 10.5, MutedBrush), new Point(bar.X, bar.Bottom + 2));
-            var highText = Text(high, 10.5, MutedBrush);
-            context.DrawText(highText, new Point(bar.Right - highText.Width, bar.Bottom + 2));
-
             // The Debt city has no unscored buildings to explain.
-            if (model.Mode != CityMode.Debt)
-            {
-                var swatch = new Rect(bar.Right + 18, bar.Y, 10, 10);
-                context.DrawRectangle(new ImmutableSolidColorBrush(none), null, swatch, 2, 2);
-                context.DrawText(Text("no change", 10.5, MutedBrush), new Point(swatch.Right + 5, swatch.Y - 2));
-            }
+            DrawRamp(context, panel.TopLeft + new Point(10, 28), ramp, low, high, model.Mode == CityMode.Debt ? null : none);
         }
 
         var hint = Text("Drag: orbit · Right-drag: pan · Wheel: zoom · WASD: move · Space/Ctrl: up/down · Click: open · Home: reset", 11, MutedBrush);
         if (hint.Width + panel.Right + 30 < bounds.Width)
         {
             context.DrawText(hint, new Point(bounds.Width - hint.Width - 12, bounds.Height - hint.Height - 10));
+        }
+    }
+
+    // The colour scale: a bar, its two ends named, and (with one) the colour
+    // of buildings without a value.
+    private static void DrawRamp(DrawingContext context, Point at, Color[] ramp, string low, string high, Color? none)
+    {
+        var bar = new Rect(at.X, at.Y, 120, 10);
+        var stops = new GradientStops();
+        for (var i = 0; i < ramp.Length; i++)
+        {
+            stops.Add(new GradientStop(ramp[i], (double)i / (ramp.Length - 1)));
+        }
+
+        context.DrawRectangle(new LinearGradientBrush
+        {
+            StartPoint = new RelativePoint(0, 0, RelativeUnit.Relative),
+            EndPoint = new RelativePoint(1, 0, RelativeUnit.Relative),
+            GradientStops = stops,
+        }, null, bar, 2, 2);
+        context.DrawText(Text(low, 10.5, MutedBrush), new Point(bar.X, bar.Bottom + 2));
+        var highText = Text(high, 10.5, MutedBrush);
+        context.DrawText(highText, new Point(bar.Right - highText.Width, bar.Bottom + 2));
+
+        if (none is { } color)
+        {
+            var swatch = new Rect(bar.Right + 18, bar.Y, 10, 10);
+            context.DrawRectangle(new ImmutableSolidColorBrush(color), null, swatch, 2, 2);
+            context.DrawText(Text("no change", 10.5, MutedBrush), new Point(swatch.Right + 5, swatch.Y - 2));
         }
     }
 
