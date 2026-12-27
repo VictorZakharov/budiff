@@ -59,19 +59,7 @@ public sealed class MarkdownPreviewer : IDocumentPreviewer
             }
 
             anyChange = true;
-            for (var j = Math.Max(0, i - ContextBlocks); j <= Math.Min(blocks.Count - 1, i + ContextBlocks); j++)
-            {
-                visible[j] = true;
-            }
-
-            for (var j = i - 1; j >= 0; j--)
-            {
-                if (blocks[j].Block is HeadingBlock)
-                {
-                    visible[j] = true;
-                    break;
-                }
-            }
+            ShowAround(blocks, visible, i);
         }
 
         if (!collapse || !anyChange)
@@ -92,6 +80,24 @@ public sealed class MarkdownPreviewer : IDocumentPreviewer
         }
 
         return visible;
+    }
+
+    // A change's context, and the heading above it.
+    private static void ShowAround(IReadOnlyList<PreviewBlock> blocks, bool[] visible, int change)
+    {
+        for (var i = Math.Max(0, change - ContextBlocks); i <= Math.Min(blocks.Count - 1, change + ContextBlocks); i++)
+        {
+            visible[i] = true;
+        }
+
+        for (var i = change - 1; i >= 0; i--)
+        {
+            if (blocks[i].Block is HeadingBlock)
+            {
+                visible[i] = true;
+                break;
+            }
+        }
     }
 
     // GitHub's heading anchors: slug -> block, the document's new version
