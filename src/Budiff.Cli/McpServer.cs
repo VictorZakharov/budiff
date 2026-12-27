@@ -69,7 +69,7 @@ internal sealed class McpServer
             }
 
             id = TryCloneId(root);
-            if (!root.TryGetProperty("method", out var methodElement))
+            if (!root.TryGetProperty("method", out var method) || method.ValueKind != JsonValueKind.String)
             {
                 if (id is not null)
                 {
@@ -79,32 +79,11 @@ internal sealed class McpServer
                 return;
             }
 
-            if (methodElement.ValueKind != JsonValueKind.String)
+            // Without an id it is a notification: never answered.
+            if (id is not null)
             {
-                if (id is not null)
-                {
-                    WriteError(id, -32600, "Invalid Request");
-                }
-
-                return;
+                WriteResult(id, Dispatch(method.GetString() ?? string.Empty, root));
             }
-
-            if (id is null)
-            {
-                return;
-            }
-
-            var method = methodElement.GetString() ?? string.Empty;
-            var result = method switch
-            {
-                "initialize" => Initialize(root),
-                "ping" => new JsonObject(),
-                "tools/list" => ToolsList(),
-                "tools/call" => ToolsCall(root),
-                _ => throw new JsonRpcException(-32601, "Method not found"),
-            };
-
-            WriteResult(id, result);
         }
         catch (JsonException)
         {
@@ -120,6 +99,15 @@ internal sealed class McpServer
             WriteError(id, -32603, "Internal error");
         }
     }
+
+    private JsonNode Dispatch(string method, JsonElement root) => method switch
+    {
+        "initialize" => Initialize(root),
+        "ping" => new JsonObject(),
+        "tools/list" => ToolsList(),
+        "tools/call" => ToolsCall(root),
+        _ => throw new JsonRpcException(-32601, "Method not found"),
+    };
 
     private JsonNode Initialize(JsonElement root)
     {

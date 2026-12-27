@@ -340,34 +340,12 @@ public partial class DiffView : UserControl
         if (e.PropertyName == nameof(DiffViewModel.IsViewMode) && _flipAnchor is { } anchor && _model is { } flipped)
         {
             _flipAnchor = null;
-            var row = flipped.RowIndexNear(anchor);
-            if (row > 0)
-            {
-                ScrollRestore.Start(RowsScroller, row * RowHeight, () => RowTop(row));
-            }
-            else
-            {
-                ScrollRestore.Cancel(RowsScroller);
-                RowsScroller.Offset = new Vector(RowsScroller.Offset.X, 0);
-            }
+            ScrollToRow(RowsScroller, flipped.RowIndexNear(anchor));
         }
 
-        // Wrap toggled: re-measure the rows from their panel down, in one pass.
-        // Otherwise the panel measures first and skips the rows (they still
-        // read as valid - only the text deep inside changed), the text then
-        // grows them on its own, and the panel, finding heights it did not
-        // measure, loses which row is at the top: it guesses another from the
-        // average height, jumps there and rebuilds every row on screen.
-        if (e.PropertyName == nameof(DiffViewModel.WrapLines) && RowsHost.ItemsPanelRoot is { } panel)
+        if (e.PropertyName == nameof(DiffViewModel.WrapLines))
         {
-            panel.InvalidateMeasure();
-            foreach (var row in panel.Children)
-            {
-                foreach (var layoutable in global::Avalonia.VisualTree.VisualExtensions.GetSelfAndVisualDescendants(row).OfType<global::Avalonia.Layout.Layoutable>())
-                {
-                    layoutable.InvalidateMeasure();
-                }
-            }
+            RemeasureRows();
         }
 
         if (e.PropertyName is nameof(DiffViewModel.IsPreviewActive) or nameof(DiffViewModel.PreviewVersion))
@@ -383,39 +361,71 @@ public partial class DiffView : UserControl
             && IsEffectivelyVisible)
         {
             model.RestoreScroll = null;
-            var scroller = model.IsPreviewActive ? PreviewHost.Content as ScrollViewer : RowsScroller;
-            if (spot.FileStart)
-            {
-                // The top needs no holding; a row further down does while
-                // the rows above it are still being measured.
-                var row = model.IsPreviewActive ? 0 : model.StartRow();
-                if (row > 0)
-                {
-                    ScrollRestore.Start(scroller, row * RowHeight, () => RowTop(row));
-                }
-                else if (scroller is not null)
-                {
-                    ScrollRestore.Cancel(scroller);
-                    scroller.Offset = new Vector(scroller.Offset.X, 0);
-                }
-            }
-            else if (spot.Preview && model.IsPreviewActive && _reusedPreview && scroller is not null)
-            {
-                // The same control came back: it is already there.
-                scroller.Offset = new Vector(scroller.Offset.X, spot.Offset);
-            }
-            else if (spot.Preview == model.IsPreviewActive)
-            {
-                ScrollRestore.Start(scroller, spot.Offset);
-            }
+            RestoreSpot(model, spot);
+        }
+    }
 
-            // No scroll event comes when the spot was already the offset (the
-            // line diff kept from an earlier file): report it, or the spot
-            // still describes the file shown before.
-            if (scroller is not null)
+    // The top needs no holding; a row further down does while the rows above
+    // it are still being measured.
+    private void ScrollToRow(ScrollViewer? scroller, int row)
+    {
+        if (row > 0)
+        {
+            ScrollRestore.Start(scroller, row * RowHeight, () => RowTop(row));
+        }
+        else if (scroller is not null)
+        {
+            ScrollRestore.Cancel(scroller);
+            scroller.Offset = new Vector(scroller.Offset.X, 0);
+        }
+    }
+
+    // Wrap toggled: re-measure the rows from their panel down, in one pass.
+    // Otherwise the panel measures first and skips the rows (they still
+    // read as valid - only the text deep inside changed), the text then
+    // grows them on its own, and the panel, finding heights it did not
+    // measure, loses which row is at the top: it guesses another from the
+    // average height, jumps there and rebuilds every row on screen.
+    private void RemeasureRows()
+    {
+        if (RowsHost.ItemsPanelRoot is not { } panel)
+        {
+            return;
+        }
+
+        panel.InvalidateMeasure();
+        foreach (var row in panel.Children)
+        {
+            foreach (var layoutable in global::Avalonia.VisualTree.VisualExtensions.GetSelfAndVisualDescendants(row).OfType<global::Avalonia.Layout.Layoutable>())
             {
-                ReportScroll(scroller, model.IsPreviewActive);
+                layoutable.InvalidateMeasure();
             }
+        }
+    }
+
+    private void RestoreSpot(DiffViewModel model, DiffScrollSpot spot)
+    {
+        var scroller = model.IsPreviewActive ? PreviewHost.Content as ScrollViewer : RowsScroller;
+        if (spot.FileStart)
+        {
+            ScrollToRow(scroller, model.IsPreviewActive ? 0 : model.StartRow());
+        }
+        else if (spot.Preview && model.IsPreviewActive && _reusedPreview && scroller is not null)
+        {
+            // The same control came back: it is already there.
+            scroller.Offset = new Vector(scroller.Offset.X, spot.Offset);
+        }
+        else if (spot.Preview == model.IsPreviewActive)
+        {
+            ScrollRestore.Start(scroller, spot.Offset);
+        }
+
+        // No scroll event comes when the spot was already the offset (the
+        // line diff kept from an earlier file): report it, or the spot
+        // still describes the file shown before.
+        if (scroller is not null)
+        {
+            ReportScroll(scroller, model.IsPreviewActive);
         }
     }
 
@@ -498,66 +508,75 @@ public partial class DiffView : UserControl
             return;
         }
 
-        if (_model is { IsPreviewActive: true, Previewer: { } previewer })
-        {
-            // The next file is on its way; it renders when it lands.
-            if (_model.IsLoading)
-            {
-                return;
-            }
-
-            var request = _model.CreatePreviewRequest();
-            var key = new PreviewKey(request.FileName, request.Context?.DocumentPath, request.Mode, request.CollapseUnchanged, request.OldText, request.NewText);
-            if (key == _shownPreview && PreviewHost.Content is not null)
-            {
-                return;
-            }
-
-            var cached = _previews.FindIndex(p => p.Key == key);
-            Control preview;
-            if (cached >= 0)
-            {
-                preview = _previews[cached].View;
-                _previews.RemoveAt(cached);
-                _reusedPreview = true;
-
-                // Another document reached other than by Back starts at the top.
-                if (_model.RestoreScroll is null && preview is ScrollViewer reused && !key.SameDocument(_shownPreview))
-                {
-                    reused.Offset = default;
-                }
-            }
-            else
-            {
-                preview = previewer.Render(request, PreviewTheme());
-                if (preview is ScrollViewer scroller)
-                {
-                    scroller.ScrollChanged += (_, _) => ReportScroll(scroller, preview: true);
-                }
-
-                _reusedPreview = false;
-            }
-
-            _previews.Add((key, preview));
-            if (_previews.Count > PreviewCacheSize)
-            {
-                _previews.RemoveAt(0);
-            }
-
-            _shownPreview = key;
-            PreviewHost.Content = preview;
-
-            // A reused preview comes back already scrolled - no scroll event
-            // tells where, and a link followed next must remember this spot.
-            if (preview is ScrollViewer shown)
-            {
-                ReportScroll(shown, preview: true);
-            }
-        }
-        else
+        if (_model is not { IsPreviewActive: true, Previewer: { } previewer } model)
         {
             PreviewHost.Content = null;
+            return;
         }
+
+        // The next file is on its way; it renders when it lands.
+        if (model.IsLoading)
+        {
+            return;
+        }
+
+        var request = model.CreatePreviewRequest();
+        var key = new PreviewKey(request.FileName, request.Context?.DocumentPath, request.Mode, request.CollapseUnchanged, request.OldText, request.NewText);
+        if (key == _shownPreview && PreviewHost.Content is not null)
+        {
+            return;
+        }
+
+        var preview = TakeCachedPreview(key, model) ?? RenderPreview(previewer, request);
+        _previews.Add((key, preview));
+        if (_previews.Count > PreviewCacheSize)
+        {
+            _previews.RemoveAt(0);
+        }
+
+        _shownPreview = key;
+        PreviewHost.Content = preview;
+
+        // A reused preview comes back already scrolled - no scroll event
+        // tells where, and a link followed next must remember this spot.
+        if (preview is ScrollViewer shown)
+        {
+            ReportScroll(shown, preview: true);
+        }
+    }
+
+    // The preview rendered for this content before, out of the cache (its
+    // caller puts it back as the newest); null when it is not there.
+    private Control? TakeCachedPreview(PreviewKey key, DiffViewModel model)
+    {
+        var cached = _previews.FindIndex(p => p.Key == key);
+        _reusedPreview = cached >= 0;
+        if (cached < 0)
+        {
+            return null;
+        }
+
+        var preview = _previews[cached].View;
+        _previews.RemoveAt(cached);
+
+        // Another document reached other than by Back starts at the top.
+        if (model.RestoreScroll is null && preview is ScrollViewer reused && !key.SameDocument(_shownPreview))
+        {
+            reused.Offset = default;
+        }
+
+        return preview;
+    }
+
+    private Control RenderPreview(IDocumentPreviewer previewer, DocumentPreviewRequest request)
+    {
+        var preview = previewer.Render(request, PreviewTheme());
+        if (preview is ScrollViewer scroller)
+        {
+            scroller.ScrollChanged += (_, _) => ReportScroll(scroller, preview: true);
+        }
+
+        return preview;
     }
 
     private DocumentPreviewTheme PreviewTheme() => new(

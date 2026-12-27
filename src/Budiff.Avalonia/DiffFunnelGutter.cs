@@ -433,44 +433,47 @@ public sealed class DiffFunnelGutter : Control, ICustomHitTest
                 continue;
             }
 
-            int leftFirst = -1, leftLast = -1, rightFirst = -1, rightLast = -1;
-            var added = false;
-            var removed = false;
-            var modified = false;
-            var j = i;
-            while (j < rows.Count && !rows[j].IsGap && rows[j].Kind != DiffKind.Unchanged)
+            var end = i;
+            while (end < rows.Count && !rows[end].IsGap && rows[end].Kind != DiffKind.Unchanged)
             {
-                var row = rows[j];
-                if (row.OldNo is not null)
-                {
-                    if (leftFirst < 0)
-                    {
-                        leftFirst = j;
-                    }
-
-                    leftLast = j;
-                }
-
-                if (row.NewNo is not null)
-                {
-                    if (rightFirst < 0)
-                    {
-                        rightFirst = j;
-                    }
-
-                    rightLast = j;
-                }
-
-                modified |= row.Kind == DiffKind.Modified;
-                added |= row.Kind == DiffKind.Added;
-                removed |= row.Kind == DiffKind.Removed;
-                j++;
+                end++;
             }
 
-            var kind = modified || (added && removed) ? DiffKind.Modified : added ? DiffKind.Added : DiffKind.Removed;
-            _blocks.Add(new ChangeBlock(i, leftFirst, leftLast, rightFirst, rightLast, kind));
-            i = j;
+            _blocks.Add(BlockOf(rows, i, end));
+            i = end;
         }
+    }
+
+    // The run of changed rows [from, to): where each side's lines start and
+    // end in it (-1: none), and what the run is as a whole.
+    private static ChangeBlock BlockOf(List<DiffRowVm> rows, int from, int to)
+    {
+        int leftFirst = -1, leftLast = -1, rightFirst = -1, rightLast = -1;
+        var added = false;
+        var removed = false;
+        var modified = false;
+        for (var j = from; j < to; j++)
+        {
+            var row = rows[j];
+            if (row.OldNo is not null)
+            {
+                leftFirst = leftFirst < 0 ? j : leftFirst;
+                leftLast = j;
+            }
+
+            if (row.NewNo is not null)
+            {
+                rightFirst = rightFirst < 0 ? j : rightFirst;
+                rightLast = j;
+            }
+
+            modified |= row.Kind == DiffKind.Modified;
+            added |= row.Kind == DiffKind.Added;
+            removed |= row.Kind == DiffKind.Removed;
+        }
+
+        var kind = modified || (added && removed) ? DiffKind.Modified : added ? DiffKind.Added : DiffKind.Removed;
+        return new ChangeBlock(from, leftFirst, leftLast, rightFirst, rightLast, kind);
     }
 
     private static IBrush Brush(string hex) => HexBrush.Parse(hex);

@@ -23,64 +23,13 @@ internal static partial class UnifiedDiffParser
                 continue;
             }
 
-            if (line.StartsWith("--- ", StringComparison.Ordinal))
+            // A plain `diff -u` has no "diff --git" line: its file starts here.
+            if (line.StartsWith("--- ", StringComparison.Ordinal) || line.StartsWith("+++ ", StringComparison.Ordinal))
             {
                 current ??= new FileBuilder("stdin.diff");
-                current.SetOldPath(ParseFileMarker(line[4..]));
-                continue;
             }
 
-            if (line.StartsWith("+++ ", StringComparison.Ordinal))
-            {
-                current ??= new FileBuilder("stdin.diff");
-                current.SetNewPath(ParseFileMarker(line[4..]));
-                continue;
-            }
-
-            if (current is null)
-            {
-                continue;
-            }
-
-            if (line.StartsWith("new file mode ", StringComparison.Ordinal))
-            {
-                current.State = GitFileState.Added;
-                continue;
-            }
-
-            if (line.StartsWith("deleted file mode ", StringComparison.Ordinal))
-            {
-                current.State = GitFileState.Deleted;
-                continue;
-            }
-
-            if (line.StartsWith("rename from ", StringComparison.Ordinal))
-            {
-                current.SetOldPath(NormalizeDiffPath(line["rename from ".Length..]));
-                current.State = GitFileState.Renamed;
-                continue;
-            }
-
-            if (line.StartsWith("rename to ", StringComparison.Ordinal))
-            {
-                current.SetNewPath(NormalizeDiffPath(line["rename to ".Length..]));
-                current.State = GitFileState.Renamed;
-                continue;
-            }
-
-            if (line.StartsWith("Binary files ", StringComparison.Ordinal))
-            {
-                current.MarkBinary();
-                continue;
-            }
-
-            if (line.StartsWith("@@ ", StringComparison.Ordinal))
-            {
-                current.StartHunk(line);
-                continue;
-            }
-
-            current.AddHunkLine(line);
+            current?.Read(line);
         }
 
         AddCurrent();
@@ -178,9 +127,77 @@ internal static partial class UnifiedDiffParser
 
         public string? OldPath { get; private set; }
 
-        public GitFileState State { get; set; } = GitFileState.Modified;
+        public GitFileState State { get; private set; } = GitFileState.Modified;
 
-        public void SetOldPath(string path)
+        // One line of this file's part of the diff, after its "diff --git" line.
+        public void Read(string line)
+        {
+            if (ReadPath(line) || ReadChangeType(line))
+            {
+                return;
+            }
+
+            if (line.StartsWith("@@ ", StringComparison.Ordinal))
+            {
+                StartHunk(line);
+            }
+            else
+            {
+                AddHunkLine(line);
+            }
+        }
+
+        private bool ReadPath(string line)
+        {
+            if (line.StartsWith("--- ", StringComparison.Ordinal))
+            {
+                SetOldPath(ParseFileMarker(line[4..]));
+            }
+            else if (line.StartsWith("+++ ", StringComparison.Ordinal))
+            {
+                SetNewPath(ParseFileMarker(line[4..]));
+            }
+            else if (line.StartsWith("rename from ", StringComparison.Ordinal))
+            {
+                SetOldPath(NormalizeDiffPath(line["rename from ".Length..]));
+                State = GitFileState.Renamed;
+            }
+            else if (line.StartsWith("rename to ", StringComparison.Ordinal))
+            {
+                SetNewPath(NormalizeDiffPath(line["rename to ".Length..]));
+                State = GitFileState.Renamed;
+            }
+            else
+            {
+                return false;
+            }
+
+            return true;
+        }
+
+        private bool ReadChangeType(string line)
+        {
+            if (line.StartsWith("new file mode ", StringComparison.Ordinal))
+            {
+                State = GitFileState.Added;
+            }
+            else if (line.StartsWith("deleted file mode ", StringComparison.Ordinal))
+            {
+                State = GitFileState.Deleted;
+            }
+            else if (line.StartsWith("Binary files ", StringComparison.Ordinal))
+            {
+                MarkBinary();
+            }
+            else
+            {
+                return false;
+            }
+
+            return true;
+        }
+
+        private void SetOldPath(string path)
         {
             _hasMetadata = true;
             if (path.Length == 0)
@@ -196,7 +213,7 @@ internal static partial class UnifiedDiffParser
             }
         }
 
-        public void SetNewPath(string path)
+        private void SetNewPath(string path)
         {
             _hasMetadata = true;
             if (path.Length == 0)
@@ -213,13 +230,13 @@ internal static partial class UnifiedDiffParser
             }
         }
 
-        public void MarkBinary()
+        private void MarkBinary()
         {
             _hasMetadata = true;
             _isBinary = true;
         }
 
-        public void StartHunk(string header)
+        private void StartHunk(string header)
         {
             FlushPending();
 
@@ -235,7 +252,7 @@ internal static partial class UnifiedDiffParser
             _inHunk = true;
         }
 
-        public void AddHunkLine(string line)
+        private void AddHunkLine(string line)
         {
             if (!_inHunk || line.Length == 0)
             {

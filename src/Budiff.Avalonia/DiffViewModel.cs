@@ -173,28 +173,36 @@ public sealed partial class DiffViewModel : ObservableObject
             lines[i] = _all[i].NewNo is not null ? _all[i].NewText : _all[i].OldText;
         }
 
-        // A wholly added (or deleted) file is all change: skip its imports too.
         var target = ImportPreamble.FirstUsefulLine(lines);
-        for (var i = 0; i < target && !IsSinglePane; i++)
+        if (!IsSinglePane)
+        {
+            target = Math.Min(target, FirstChange());
+        }
+
+        // (A wholly added or deleted file is all change: its imports are
+        // skipped too.)
+        return target == 0 ? 0 : RowShowing(target);
+    }
+
+    // The first changed row of the diff; past its end when there is none.
+    private int FirstChange()
+    {
+        for (var i = 0; i < _all.Count; i++)
         {
             if (_all[i].Kind != DiffKind.Unchanged)
             {
-                target = i;
-                break;
+                return i;
             }
         }
 
-        if (target == 0)
-        {
-            return 0;
-        }
+        return _all.Count;
+    }
 
-        var index = new Dictionary<DiffRow, int>(ReferenceEqualityComparer.Instance);
-        for (var i = 0; i < _all.Count; i++)
-        {
-            index[_all[i]] = i;
-        }
-
+    // Where in Rows the diff's row target shows: its own row, or the gap it
+    // is folded into; 0 when nothing at or after it is shown.
+    private int RowShowing(int target)
+    {
+        var index = IndexOfAll();
         for (var k = 0; k < Rows.Count; k++)
         {
             if (Rows[k].Source is { } source && index[source] >= target)
@@ -205,6 +213,18 @@ public sealed partial class DiffViewModel : ObservableObject
         }
 
         return 0;
+    }
+
+    // Each row of the diff, by reference, with its place in it.
+    private Dictionary<DiffRow, int> IndexOfAll()
+    {
+        var index = new Dictionary<DiffRow, int>(ReferenceEqualityComparer.Instance);
+        for (var i = 0; i < _all.Count; i++)
+        {
+            index[_all[i]] = i;
+        }
+
+        return index;
     }
 
     // After following a preview link, Back (header button, Alt+Left, the
@@ -451,6 +471,46 @@ public sealed partial class DiffViewModel : ObservableObject
         // same rows keeps them, and needs it to finish; new rows start their
         // own (SetDiff), which ends it.
 
+        StartLoadingTimer(gen);
+
+        // The result comes back through the dispatcher taken here, on the UI
+        // thread (see HighlightAsync).
+        var ui = Dispatcher.UIThread;
+        Task.Run(() =>
+        {
+            var result = RunLoader(loader);
+
+            // The previous file stays on screen, blame and all, until the
+            // new rows land - with their blame when it is quick.
+            Volatile.Write(ref _rowsReadyGen, gen);
+            var rowsBlame = result.Rows is not null ? blame : null;
+            var blameReady = rowsBlame is not null && Finished(rowsBlame, BlameWaitMs);
+            ui.Post(() =>
+            {
+                if (gen == _loadGen)
+                {
+                    Land(result, rowsBlame, blameReady);
+                }
+            });
+
+            if (rowsBlame is not null && !blameReady)
+            {
+                rowsBlame.ContinueWith(
+                    done => ui.Post(() =>
+                    {
+                        if (gen == _loadGen && done.IsCompletedSuccessfully)
+                        {
+                            SetBlame(done.Result.Old, done.Result.New);
+                        }
+                    }),
+                    TaskScheduler.Default);
+            }
+        });
+    }
+
+    // Shows the loading indicator if the rows of this load take a while.
+    private void StartLoadingTimer(int gen)
+    {
         _loadingTimer?.Stop();
         _loadingTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(LoadingIndicatorDelayMs) };
         _loadingTimer.Tick += (_, _) =>
@@ -462,68 +522,43 @@ public sealed partial class DiffViewModel : ObservableObject
             }
         };
         _loadingTimer.Start();
+    }
 
-        // The result comes back through the dispatcher taken here, on the UI
-        // thread (see HighlightAsync).
-        var ui = Dispatcher.UIThread;
-        Task.Run(() =>
+    private static DiffResult RunLoader(Func<DiffResult> loader)
+    {
+        try
         {
-            DiffResult result;
-            try
+            return loader();
+        }
+        catch
+        {
+            return DiffResult.Message("Could not load this diff.");
+        }
+    }
+
+    // A finished load goes on screen; blame: the one coming with its rows
+    // (null: none).
+    private void Land(DiffResult result, Task<BlameSides>? blame, bool blameReady)
+    {
+        _loadingTimer?.Stop();
+        IsLoading = false;
+        if (result.Rows is not { } rows)
+        {
+            SetPlaceholder(result.Placeholder ?? "Nothing to show.");
+            return;
+        }
+
+        if (blame is not null)
+        {
+            // Not ready: the column keeps its width, empty, until it is.
+            (_blameOld, _blameNew) = blameReady ? (blame.Result.Old, blame.Result.New) : (null, null);
+            if (blameReady)
             {
-                result = loader();
+                FitBlameColumn();
             }
-            catch
-            {
-                result = DiffResult.Message("Could not load this diff.");
-            }
+        }
 
-            // The previous file stays on screen, blame and all, until the
-            // new rows land - with their blame when it is quick.
-            Volatile.Write(ref _rowsReadyGen, gen);
-            var blameReady = blame is not null && result.Rows is not null && Finished(blame, BlameWaitMs);
-            ui.Post(() =>
-            {
-                if (gen != _loadGen)
-                {
-                    return;
-                }
-
-                _loadingTimer?.Stop();
-                IsLoading = false;
-                if (result.Rows is { } rows)
-                {
-                    if (blame is not null)
-                    {
-                        // Not ready: the column keeps its width, empty, until it is.
-                        (_blameOld, _blameNew) = blameReady ? (blame.Result.Old, blame.Result.New) : (null, null);
-                        if (blameReady)
-                        {
-                            FitBlameColumn();
-                        }
-                    }
-
-                    SetDiff(rows);
-                }
-                else
-                {
-                    SetPlaceholder(result.Placeholder ?? "Nothing to show.");
-                }
-            });
-
-            if (blame is not null && !blameReady && result.Rows is not null)
-            {
-                blame.ContinueWith(
-                    done => ui.Post(() =>
-                    {
-                        if (gen == _loadGen && done.IsCompletedSuccessfully)
-                        {
-                            SetBlame(done.Result.Old, done.Result.New);
-                        }
-                    }),
-                    TaskScheduler.Default);
-            }
-        });
+        SetDiff(rows);
     }
 
     private static bool Finished(Task task, int waitMs)
@@ -633,37 +668,8 @@ public sealed partial class DiffViewModel : ObservableObject
         _expandedGaps.Clear();
         HorizontalScroll = 0;
 
-        // A missing side diffs as no lines (LineDiff.Compute), so a wholly
-        // added or deleted file is all Added or all Removed rows.
-        var anyChange = false;
-        var allAdded = true;
-        var allRemoved = true;
-        var newSide = false;
-        foreach (var row in rows)
-        {
-            anyChange |= row.Kind != DiffKind.Unchanged;
-            allAdded &= row.Kind == DiffKind.Added;
-            allRemoved &= row.Kind == DiffKind.Removed;
-            newSide |= row.NewNo is not null;
-        }
-
-        // Identical sides (no change at all) show the file itself: one pane,
-        // nothing folded away - collapsing would hide the whole file in a gap.
-        _hasChanges = anyChange;
-        _hasNewSide = newSide;
-        _diffSinglePane = !anyChange || allAdded || allRemoved;
+        ReadShape(rows);
         NotifyViewState();
-        _previewMode = !anyChange || allAdded ? DocumentPreviewMode.NewOnly
-            : allRemoved ? DocumentPreviewMode.OldOnly
-            : DocumentPreviewMode.Diff;
-
-        var maxLen = 0;
-        foreach (var row in rows)
-        {
-            maxLen = Math.Max(maxLen, Math.Max(row.OldText?.Length ?? 0, row.NewText?.Length ?? 0));
-        }
-
-        _maxLineLength = maxLen;
         UpdateMaxScroll();
 
         var (oldLines, newLines) = ReconstructSides();
@@ -671,6 +677,51 @@ public sealed partial class DiffViewModel : ObservableObject
         _newRuns = Plain(newLines);
         Rebuild();
         PreviewVersion++;
+        StartHighlighting(oldLines, newLines);
+    }
+
+    // What the rows say about the diff as a whole: whether it changes
+    // anything, which sides it has, and its longest line.
+    private void ReadShape(IReadOnlyList<DiffRow> rows)
+    {
+        // A missing side diffs as no lines (LineDiff.Compute), so a wholly
+        // added or deleted file is all Added or all Removed rows.
+        var anyChange = false;
+        var allAdded = true;
+        var allRemoved = true;
+        var newSide = false;
+        var maxLen = 0;
+        foreach (var row in rows)
+        {
+            anyChange |= row.Kind != DiffKind.Unchanged;
+            allAdded &= row.Kind == DiffKind.Added;
+            allRemoved &= row.Kind == DiffKind.Removed;
+            newSide |= row.NewNo is not null;
+            maxLen = Math.Max(maxLen, Math.Max(row.OldText?.Length ?? 0, row.NewText?.Length ?? 0));
+        }
+
+        // Identical sides (no change at all) show the file itself: one pane,
+        // nothing folded away - collapsing would hide the whole file in a gap.
+        _hasChanges = anyChange;
+        _hasNewSide = newSide;
+        _diffSinglePane = !anyChange || allAdded || allRemoved;
+        _previewMode = !anyChange || allAdded ? DocumentPreviewMode.NewOnly
+            : allRemoved ? DocumentPreviewMode.OldOnly
+            : DocumentPreviewMode.Diff;
+        _maxLineLength = maxLen;
+    }
+
+    // Colours the rows on screen first, in the background; ends a
+    // highlighting still under way.
+    private void StartHighlighting(string[] oldLines, string[] newLines)
+    {
+        var gen = ++_tokenizeGen;
+        IsHighlighting = oldLines.Length + newLines.Length > HighlightIndicatorThreshold
+            && SyntaxHighlighter is not null;
+        if (SyntaxHighlighter is null)
+        {
+            return;
+        }
 
         var displayed = new List<DiffRow>(Rows.Count);
         foreach (var vm in Rows)
@@ -682,16 +733,9 @@ public sealed partial class DiffViewModel : ObservableObject
         }
 
         var hasHidden = displayed.Count < _all.Count;
-        var gen = ++_tokenizeGen;
         var extension = Extension;
-        IsHighlighting = oldLines.Length + newLines.Length > HighlightIndicatorThreshold
-            && SyntaxHighlighter is not null;
-
-        if (SyntaxHighlighter is not null)
-        {
-            var ui = Dispatcher.UIThread;
-            Task.Run(() => HighlightAsync(oldLines, newLines, displayed, hasHidden, extension, gen, ui));
-        }
+        var ui = Dispatcher.UIThread;
+        Task.Run(() => HighlightAsync(oldLines, newLines, displayed, hasHidden, extension, gen, ui));
     }
 
     public void ExpandGap(int runStart)
@@ -707,45 +751,9 @@ public sealed partial class DiffViewModel : ObservableObject
     {
         try
         {
-            var oldSession = SyntaxHighlighter?.CreateSession(extension, oldLines.Length);
-            var newSession = SyntaxHighlighter?.CreateSession(extension, newLines.Length);
-
-            if (oldSession is not null || newSession is not null)
-            {
-                object? oldState = null;
-                object? newState = null;
-                var oldBatch = new List<(int Line, DiffRun[] Runs)>();
-                var newBatch = new List<(int Line, DiffRun[] Runs)>();
-                var pending = 0;
-
-                foreach (var row in displayed)
-                {
-                    if (oldSession is not null && row.OldNo is { } oldNo)
-                    {
-                        var result = oldSession.HighlightLine(row.OldText ?? string.Empty, oldState);
-                        oldState = result.State;
-                        oldBatch.Add((oldNo, result.Runs.ToArray()));
-                    }
-
-                    if (newSession is not null && row.NewNo is { } newNo)
-                    {
-                        var result = newSession.HighlightLine(row.NewText ?? string.Empty, newState);
-                        newState = result.State;
-                        newBatch.Add((newNo, result.Runs.ToArray()));
-                    }
-
-                    if (++pending >= ViewportChunkRows)
-                    {
-                        PublishRuns(oldBatch, newBatch, gen, ui);
-                        oldBatch = new List<(int Line, DiffRun[] Runs)>();
-                        newBatch = new List<(int Line, DiffRun[] Runs)>();
-                        pending = 0;
-                    }
-                }
-
-                PublishRuns(oldBatch, newBatch, gen, ui);
-            }
-
+            var oldSide = new SideHighlighter(SyntaxHighlighter?.CreateSession(extension, oldLines.Length));
+            var newSide = new SideHighlighter(SyntaxHighlighter?.CreateSession(extension, newLines.Length));
+            HighlightDisplayed(displayed, oldSide, newSide, gen, ui);
             if (hasHidden)
             {
                 var oldTok = TokenizeAll(oldLines, extension);
@@ -762,27 +770,66 @@ public sealed partial class DiffViewModel : ObservableObject
                     ApplyRuns();
                     IsHighlighting = false;
                 });
-            }
-            else
-            {
-                ui.Post(() =>
-                {
-                    if (gen == _tokenizeGen)
-                    {
-                        IsHighlighting = false;
-                    }
-                });
+                return;
             }
         }
         catch
         {
-            ui.Post(() =>
+            // The rows not reached stay plain.
+        }
+
+        ui.Post(() =>
+        {
+            if (gen == _tokenizeGen)
             {
-                if (gen == _tokenizeGen)
-                {
-                    IsHighlighting = false;
-                }
-            });
+                IsHighlighting = false;
+            }
+        });
+    }
+
+    // The rows on screen, published a viewport's worth at a time.
+    private void HighlightDisplayed(List<DiffRow> displayed, SideHighlighter oldSide, SideHighlighter newSide, int gen, Dispatcher ui)
+    {
+        var pending = 0;
+        foreach (var row in displayed)
+        {
+            oldSide.Highlight(row.OldNo, row.OldText);
+            newSide.Highlight(row.NewNo, row.NewText);
+            if (++pending >= ViewportChunkRows)
+            {
+                PublishRuns(oldSide.TakeBatch(), newSide.TakeBatch(), gen, ui);
+                pending = 0;
+            }
+        }
+
+        PublishRuns(oldSide.TakeBatch(), newSide.TakeBatch(), gen, ui);
+    }
+
+    // One side of the diff on its way through the grammar: the state after
+    // its last line, and the lines coloured since the last batch was taken.
+    // Without a session (no grammar for the file) it colours nothing.
+    private sealed class SideHighlighter(ISyntaxHighlightSession? session)
+    {
+        private object? _state;
+        private List<(int Line, DiffRun[] Runs)> _batch = new();
+
+        public void Highlight(int? lineNo, string? text)
+        {
+            if (session is null || lineNo is not { } line)
+            {
+                return;
+            }
+
+            var result = session.HighlightLine(text ?? string.Empty, _state);
+            _state = result.State;
+            _batch.Add((line, result.Runs.ToArray()));
+        }
+
+        public List<(int Line, DiffRun[] Runs)> TakeBatch()
+        {
+            var batch = _batch;
+            _batch = new List<(int Line, DiffRun[] Runs)>();
+            return batch;
         }
     }
 
@@ -916,12 +963,7 @@ public sealed partial class DiffViewModel : ObservableObject
             return 0;
         }
 
-        var index = new Dictionary<DiffRow, int>(ReferenceEqualityComparer.Instance);
-        for (var i = 0; i < _all.Count; i++)
-        {
-            index[_all[i]] = i;
-        }
-
+        var index = IndexOfAll();
         int Start(DiffRowVm vm) => vm.Source is { } source && index.TryGetValue(source, out var at) ? at : vm.GapRunStart;
 
         var anchor = Start(row);

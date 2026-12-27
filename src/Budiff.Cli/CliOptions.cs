@@ -13,161 +13,157 @@ internal sealed record CliOptions(
     int? ContextLines,
     string? Error)
 {
+    private static readonly CliOptions Defaults = new(
+        GitRoot: false,
+        OpenGui: false,
+        Mcp: false,
+        Stdin: false,
+        ShowHelp: false,
+        ShowVersion: false,
+        BaseRef: "HEAD",
+        HeadRef: null,
+        FilePath: null,
+        Json: false,
+        Days: null,
+        ContextLines: null,
+        Error: null);
+
+    // Of several errors the last one is reported, and options that do not go
+    // together come after every error in the arguments themselves.
     public static CliOptions Parse(string[] args)
     {
-        var gitRoot = false;
-        var openGui = false;
-        var mcp = false;
-        var stdin = false;
-        var showHelp = false;
-        var showVersion = false;
-        var baseRef = "HEAD";
-        string? headRef = null;
-        string? filePath = null;
-        string? error = null;
-        var json = false;
-        int? daysOption = null;
-        int? contextLines = null;
-
+        var options = Defaults;
         for (var i = 0; i < args.Length; i++)
         {
-            var arg = args[i];
-            switch (arg)
-            {
-                case "-h":
-                case "--help":
-                    showHelp = true;
-                    break;
-                case "--version":
-                    showVersion = true;
-                    break;
-                case "-r":
-                case "--repo":
-                case "--gitroot":
-                    gitRoot = true;
-                    break;
-                case "-i":
-                    openGui = true;
-                    break;
-                case "mcp":
-                    if (filePath is null)
-                    {
-                        mcp = true;
-                    }
-                    else
-                    {
-                        error = "`mcp` must be the first positional argument.";
-                    }
-
-                    break;
-                case "--stdin":
-                    stdin = true;
-                    break;
-                case "--json":
-                    json = true;
-                    break;
-                case "--base":
-                    if (++i >= args.Length)
-                    {
-                        error = "--base requires a ref.";
-                    }
-                    else
-                    {
-                        baseRef = args[i];
-                    }
-
-                    break;
-                case "--head":
-                    if (++i >= args.Length)
-                    {
-                        error = "--head requires a ref.";
-                    }
-                    else
-                    {
-                        headRef = args[i];
-                    }
-
-                    break;
-                case "--days":
-                    if (++i >= args.Length || !int.TryParse(args[i], out var days) || days < 0)
-                    {
-                        error = "--days requires a non-negative number (0 = all time).";
-                    }
-                    else
-                    {
-                        daysOption = days;
-                    }
-
-                    break;
-                case "--context":
-                    if (++i >= args.Length || !int.TryParse(args[i], out var context) || context < 0)
-                    {
-                        error = "--context requires a non-negative number of unchanged lines to keep around changes.";
-                    }
-                    else
-                    {
-                        contextLines = context;
-                    }
-
-                    break;
-                default:
-                    if (arg.StartsWith("-", StringComparison.Ordinal))
-                    {
-                        error = $"Unknown option '{arg}'.";
-                    }
-                    else if (filePath is null)
-                    {
-                        filePath = arg;
-                    }
-                    else
-                    {
-                        error = "Only one file path can be provided.";
-                    }
-
-                    break;
-            }
+            options = options.WithFlag(args[i])
+                ?? options.WithValueOption(args, ref i)
+                ?? options.WithPositional(args[i]);
         }
 
-        if (openGui && json)
+        return options with { Error = options.Conflict() ?? options.Error };
+    }
+
+    // An option that stands alone; null when arg is not one.
+    private CliOptions? WithFlag(string arg)
+    {
+        switch (arg)
         {
-            error = "--json cannot be combined with -i.";
+            case "-h":
+            case "--help":
+                return this with { ShowHelp = true };
+            case "--version":
+                return this with { ShowVersion = true };
+            case "-r":
+            case "--repo":
+            case "--gitroot":
+                return this with { GitRoot = true };
+            case "-i":
+                return this with { OpenGui = true };
+            case "--stdin":
+                return this with { Stdin = true };
+            case "--json":
+                return this with { Json = true };
+            default:
+                return null;
         }
+    }
 
-        if (openGui && stdin)
+    // An option followed by its value, which i moves on to; null when args[i]
+    // is not one.
+    private CliOptions? WithValueOption(string[] args, ref int i)
+    {
+        switch (args[i])
         {
-            error = "--stdin cannot be combined with -i.";
+            case "--base":
+                return NextValue(args, ref i) is { } baseRef
+                    ? this with { BaseRef = baseRef }
+                    : this with { Error = "--base requires a ref." };
+            case "--head":
+                return NextValue(args, ref i) is { } headRef
+                    ? this with { HeadRef = headRef }
+                    : this with { Error = "--head requires a ref." };
+            case "--days":
+                return NextCount(args, ref i) is { } days
+                    ? this with { Days = days }
+                    : this with { Error = "--days requires a non-negative number (0 = all time)." };
+            case "--context":
+                return NextCount(args, ref i) is { } context
+                    ? this with { ContextLines = context }
+                    : this with { Error = "--context requires a non-negative number of unchanged lines to keep around changes." };
+            default:
+                return null;
         }
+    }
 
-        if (mcp && openGui)
+    private static string? NextValue(string[] args, ref int i)
+        => ++i < args.Length ? args[i] : null;
+
+    private static int? NextCount(string[] args, ref int i)
+        => int.TryParse(NextValue(args, ref i), out var count) && count >= 0 ? count : null;
+
+    // `mcp`, or the file to show.
+    private CliOptions WithPositional(string arg)
+    {
+        if (arg == "mcp")
         {
-            error = "mcp cannot be combined with -i.";
+            return FilePath is null
+                ? this with { Mcp = true }
+                : this with { Error = "`mcp` must be the first positional argument." };
         }
 
-        if (mcp && json)
+        if (arg.StartsWith("-", StringComparison.Ordinal))
         {
-            error = "mcp cannot be combined with --json.";
+            return this with { Error = $"Unknown option '{arg}'." };
         }
 
-        if (mcp && stdin)
+        return FilePath is null
+            ? this with { FilePath = arg }
+            : this with { Error = "Only one file path can be provided." };
+    }
+
+    // Why these options cannot be used together; null when they can.
+    private string? Conflict()
+    {
+        if (ContextLines is not null && !Json)
         {
-            error = "mcp cannot be combined with --stdin.";
+            return "--context requires --json.";
         }
 
-        if (mcp && filePath is not null)
+        if (Stdin && FilePath is not null)
         {
-            error = "mcp cannot be combined with a file path.";
+            return "--stdin cannot be combined with a file path.";
         }
 
-        if (stdin && filePath is not null)
+        return Mcp ? McpConflict() : OpenGui ? GuiConflict() : null;
+    }
+
+    private string? McpConflict()
+    {
+        if (FilePath is not null)
         {
-            error = "--stdin cannot be combined with a file path.";
+            return "mcp cannot be combined with a file path.";
         }
 
-        if (contextLines is not null && !json)
+        if (Stdin)
         {
-            error = "--context requires --json.";
+            return "mcp cannot be combined with --stdin.";
         }
 
-        return new CliOptions(gitRoot, openGui, mcp, stdin, showHelp, showVersion, baseRef, headRef, filePath, json, daysOption, contextLines, error);
+        if (Json)
+        {
+            return "mcp cannot be combined with --json.";
+        }
+
+        return OpenGui ? "mcp cannot be combined with -i." : null;
+    }
+
+    private string? GuiConflict()
+    {
+        if (Stdin)
+        {
+            return "--stdin cannot be combined with -i.";
+        }
+
+        return Json ? "--json cannot be combined with -i." : null;
     }
 }

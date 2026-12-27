@@ -32,6 +32,48 @@ public sealed class LineDiffTests
         Assert.Equal("c", rows[^1].NewText);
     }
 
+    // Past 2000 lines the Myers diff takes over: every kind of edit, at the
+    // ends and in between, still comes out in order and numbered.
+    [Fact]
+    public void Compute_LargeFile_KeepsEveryEditInPlace()
+    {
+        var oldLines = Enumerable.Range(1, 2500).Select(i => $"line {i}").ToList();
+        var newLines = oldLines.ToList();
+        newLines[1199] = "changed 1200";
+        newLines.RemoveRange(699, 2);
+        newLines.Insert(0, "first");
+        newLines.Add("last");
+
+        var rows = LineDiff.Compute(string.Join('\n', oldLines), string.Join('\n', newLines));
+
+        Assert.Equal(
+            new[]
+            {
+                new DiffRow(null, null, 1, "first", DiffKind.Added),
+                new DiffRow(700, "line 700", null, null, DiffKind.Removed),
+                new DiffRow(701, "line 701", null, null, DiffKind.Removed),
+                new DiffRow(1200, "line 1200", 1199, "changed 1200", DiffKind.Modified),
+                new DiffRow(null, null, 2500, "last", DiffKind.Added),
+            },
+            rows.Where(r => r.Kind != DiffKind.Unchanged));
+        Assert.Equal(oldLines, rows.Where(r => r.OldNo is not null).Select(r => r.OldText));
+        Assert.Equal(newLines, rows.Where(r => r.NewNo is not null).Select(r => r.NewText));
+        Assert.All(rows.Where(r => r.Kind == DiffKind.Unchanged), r => Assert.Equal(r.OldText, r.NewText));
+    }
+
+    // Too different to align: row by row instead.
+    [Fact]
+    public void Compute_LargeFileRewritten_PairsLineByLine()
+    {
+        var rows = LineDiff.Compute(
+            string.Join('\n', Enumerable.Range(1, 2100).Select(i => $"old {i}")),
+            string.Join('\n', Enumerable.Range(1, 2200).Select(i => $"new {i}")));
+
+        Assert.Equal(2200, rows.Count);
+        Assert.Equal(new DiffRow(2100, "old 2100", 2100, "new 2100", DiffKind.Modified), rows[2099]);
+        Assert.Equal(new DiffRow(null, null, 2101, "new 2101", DiffKind.Added), rows[2100]);
+    }
+
     // A missing side is no lines: a blank line after the imports must not pair
     // with it into an Unchanged row numbered 1 on the missing side.
     [Fact]

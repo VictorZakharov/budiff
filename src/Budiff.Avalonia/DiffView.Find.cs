@@ -169,38 +169,38 @@ public partial class DiffView
         var lines = SideLines(model.AllRows, _findNewSide);
         for (var line = 1; line <= lines.Count; line++)
         {
-            var text = lines[line - 1];
-            if (string.IsNullOrEmpty(text))
-            {
-                continue;
-            }
-
-            for (var at = text.IndexOf(query, System.StringComparison.OrdinalIgnoreCase); at >= 0; at = text.IndexOf(query, at + query.Length, System.StringComparison.OrdinalIgnoreCase))
-            {
-                _found.Add((line, at, at + query.Length));
-                if (!_foundByLine.TryGetValue(line, out var marks))
-                {
-                    _foundByLine[line] = marks = new List<(int, int)>();
-                }
-
-                marks.Add((at, at + query.Length));
-            }
+            AddMatches(line, lines[line - 1], query);
         }
 
         if (_found.Count > 0)
         {
             var from = keep is { } k ? (k.Item1, k.Item2) : (TopLine(), 0);
-            _foundCurrent = _found.FindIndex(f => f.Line > from.Item1 || (f.Line == from.Item1 && f.From >= from.Item2));
-            if (_foundCurrent < 0)
-            {
-                _foundCurrent = 0;
-            }
-
+            var next = _found.FindIndex(f => f.Line > from.Item1 || (f.Line == from.Item1 && f.From >= from.Item2));
+            _foundCurrent = Math.Max(next, 0);
             ShowCurrent();
         }
 
         ShowCount();
         ApplyMarks();
+    }
+
+    private void AddMatches(int line, string? text, string query)
+    {
+        if (string.IsNullOrEmpty(text))
+        {
+            return;
+        }
+
+        for (var at = text.IndexOf(query, System.StringComparison.OrdinalIgnoreCase); at >= 0; at = text.IndexOf(query, at + query.Length, System.StringComparison.OrdinalIgnoreCase))
+        {
+            _found.Add((line, at, at + query.Length));
+            if (!_foundByLine.TryGetValue(line, out var marks))
+            {
+                _foundByLine[line] = marks = new List<(int, int)>();
+            }
+
+            marks.Add((at, at + query.Length));
+        }
     }
 
     private void ClearFound()

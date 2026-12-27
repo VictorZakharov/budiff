@@ -89,6 +89,34 @@ public sealed class AnsiRendererTests
         Assert.Contains("count = 2;", text);
     }
 
+    // The colored pane: syntax colors on the change's background, the changed
+    // part on the stronger one, cut with a '>' when the line is too long.
+    [Fact]
+    public void ComposeSide_ColorsTheChange()
+    {
+        const string Esc = "\u001b";
+        const string Text = Esc + "[38;2;212;212;212m";
+        const string Red = Esc + "[38;2;1;2;3m";
+        var runs = new List<SyntaxChunk> { new("ab", Red), new("cdef", null) };
+        var inline = new[] { new InlineSegment("abc", InlineChangeKind.Unchanged), new InlineSegment("def", InlineChangeKind.Added) };
+
+        var modified = AnsiRenderer.ComposeSide(7, "abcdef", runs, inline, paneWidth: 17, DiffKind.Modified, oldSide: false);
+        Assert.EndsWith($"{Esc}[48;2;34;64;49m{Red}ab{Text}c{Esc}[48;2;46;96;64m{Text}def{Esc}[48;2;34;64;49m    {Esc}[0m", modified);
+        Assert.Contains("    7 ", modified);
+
+        var old = AnsiRenderer.ComposeSide(7, "abcdef", runs, inline, paneWidth: 17, DiffKind.Modified, oldSide: true);
+        Assert.Contains($"{Esc}[48;2;69;47;50m{Red}ab{Text}c{Esc}[48;2;104;58;62m{Text}def{Esc}[48;2;69;47;50m", old);
+
+        var removed = AnsiRenderer.ComposeSide(1, "abcdef", runs, null, paneWidth: 17, DiffKind.Removed, oldSide: true);
+        Assert.EndsWith($"{Esc}[48;2;69;47;50m{Red}ab{Text}cdef    {Esc}[0m", removed);
+
+        var cut = AnsiRenderer.ComposeSide(1, "0123456789a", [new("01234", null), new("56789a", Red)], null, paneWidth: 17, DiffKind.Unchanged, oldSide: true);
+        Assert.EndsWith($"{Text}01234{Red}5678{Text}>{Esc}[0m", cut);
+
+        var missing = AnsiRenderer.ComposeSide(null, null, null, null, paneWidth: 17, DiffKind.Added, oldSide: true);
+        Assert.EndsWith(new string(' ', 10), missing);
+    }
+
     private static ChangedFile MakeFile()
         => new(
             "src/App.cs",

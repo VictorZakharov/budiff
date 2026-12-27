@@ -131,6 +131,86 @@ public sealed partial class PullRequestModeTests
         }
     }
 
+    // A PR whose commits cannot be found: the view stays, and says why.
+    [AvaloniaFact]
+    public void PullRequestThatCannotLoad_KeepsThePeriod_AndSaysWhy()
+    {
+        var root = ReadmeFixture.BuildFixtureRepo("pr-broken");
+        var pr = new PullRequestInfo(8, "Gone", "OPEN", false, "ada", FakePullRequestSource.Now, "main", "gone", new string('a', 40), new string('b', 40), 1, 1, 1);
+        var window = new MainWindow(root, gitRoot: true) { Width = 1400, Height = 560 };
+        window.Show();
+        var analysis = window.ViewModel.Analysis;
+        WaitUntil(() => !analysis.IsScanning && analysis.Roots.Count > 0, "bird's-eye scan");
+        var files = AllFiles(window.ViewModel).Count;
+        var period = analysis.SelectedPeriod;
+
+        analysis.PullRequests = new FakePullRequestSource(new[] { pr }) { Root = root };
+        analysis.PickPullRequest = () => Task.FromResult<PullRequestInfo?>(pr);
+        analysis.SelectedPeriod = analysis.Periods.Single(p => p.IsPullRequest);
+        WaitUntil(() => analysis.SummaryText.StartsWith("Could not load PR #8: ", StringComparison.Ordinal), "the failure");
+
+        Assert.Same(period, analysis.SelectedPeriod);
+        Assert.Null(analysis.AppliedPullRequest);
+        Assert.False(analysis.IsScanning);
+        Assert.Equal(files, AllFiles(window.ViewModel).Count);
+        window.Close();
+    }
+
+    // A window that looks slow to analyze asks first; declined, the period
+    // goes back.
+    [AvaloniaFact]
+    public void SlowPeriod_AsksFirst()
+    {
+        var root = ReadmeFixture.BuildFixtureRepo("period-confirm");
+        using (var repo = new Repository(root))
+        {
+            // The same tree again, long ago: only "All time" counts it all.
+            var old = new Signature("ada", "ada@example.test", DateTimeOffset.Now.AddDays(-400));
+            var tip = repo.Head.Tip;
+            var first = repo.ObjectDatabase.CreateCommit(old, old, "old", tip.Tree, [], false);
+            var last = repo.ObjectDatabase.CreateCommit(tip.Author, tip.Committer, "new", tip.Parents.First().Tree, [first], false);
+            repo.Reset(ResetMode.Hard, last);
+        }
+
+        CodeAnalysisPanelViewModel.FolderLoadHook = (path, _, _) =>
+        {
+            if (SamePath(path, root))
+            {
+                Thread.Sleep(1800);
+            }
+        };
+        try
+        {
+            var window = new MainWindow(root, gitRoot: true) { Width = 1400, Height = 560 };
+            window.Show();
+            var analysis = window.ViewModel.Analysis;
+            WaitUntil(() => !analysis.IsScanning && analysis.Roots.Count > 0, "bird's-eye scan");
+            var period = analysis.SelectedPeriod;
+            var asked = new ConcurrentQueue<string>();
+            var answer = false;
+            analysis.ConfirmExpensive = question =>
+            {
+                asked.Enqueue(question);
+                return Task.FromResult(answer);
+            };
+
+            analysis.SelectedPeriod = analysis.Periods.Single(p => p.Label == "All time");
+            WaitUntil(() => analysis.SelectedPeriod == period, "the period to go back");
+            Assert.Matches("^All time covers 2 commits and may take about [0-9]+s to analyze. Continue\\?$", Assert.Single(asked));
+            Assert.Equal(30, analysis.AppliedSinceDays);
+
+            answer = true;
+            analysis.SelectedPeriod = analysis.Periods.Single(p => p.Label == "All time");
+            WaitUntil(() => analysis.AppliedSinceDays is null && !analysis.IsScanning, "the All time load");
+            Assert.Equal(2, asked.Count);
+            window.Close();
+        }
+        finally
+        {
+            CodeAnalysisPanelViewModel.FolderLoadHook = null;
+        }
+    }
+
     private static bool SamePath(string a, string b)
         => string.Equals(
             Path.TrimEndingDirectorySeparator(Path.GetFullPath(a)),

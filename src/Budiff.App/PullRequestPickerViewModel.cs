@@ -473,18 +473,20 @@ public sealed partial class PullRequestPickerViewModel : ObservableObject
 
         return all
             .Where(p => author is null || p.Author.Equals(author, StringComparison.OrdinalIgnoreCase))
-            .Where(p => query.State switch
-            {
-                PullRequestStateFilter.Open => p.State == "OPEN",
-                PullRequestStateFilter.Merged => p.State == "MERGED",
-                PullRequestStateFilter.Closed => p.State == "CLOSED",
-                _ => true,
-            })
+            .Where(p => HasState(p, query.State))
             .Where(p => words.All(w => p.Title.Contains(w, StringComparison.OrdinalIgnoreCase)))
             .OrderByDescending(p => p.UpdatedAt)
             .Take(PageSize)
             .ToList();
     }
+
+    private static bool HasState(PullRequestInfo pullRequest, PullRequestStateFilter state) => state switch
+    {
+        PullRequestStateFilter.Open => pullRequest.State == "OPEN",
+        PullRequestStateFilter.Merged => pullRequest.State == "MERGED",
+        PullRequestStateFilter.Closed => pullRequest.State == "CLOSED",
+        _ => true,
+    };
 
     // shown: the rows on screen stand in for this first page (see StandIn);
     // they stay if it lists the same PRs, else it replaces them.

@@ -61,16 +61,21 @@ public readonly record struct CodeShape(int MaxDepth, int DeepLines, int LongLin
             i++;
         }
 
-        var step = 0;
-        for (var c = 1; c <= MaxColumns && step == 0; c++)
-        {
-            if (byIndent[c] > 0)
-            {
-                step = c;
-            }
-        }
+        var (maxDepth, deep) = Nesting(byIndent);
+        return new CodeShape(maxDepth, deep, longLines);
+    }
 
-        step = step == 0 ? TabColumns : Math.Clamp(step, 2, 8);
+    // The file's indent step: its narrowest indentation, within reason.
+    private static int IndentStep(ReadOnlySpan<int> byIndent)
+    {
+        var narrowest = byIndent[1..].IndexOfAnyExcept(0) + 1;
+        return narrowest == 0 ? TabColumns : Math.Clamp(narrowest, 2, 8);
+    }
+
+    // The deepest level, and how many lines sit at DeepFrom or deeper.
+    private static (int MaxDepth, int Deep) Nesting(ReadOnlySpan<int> byIndent)
+    {
+        var step = IndentStep(byIndent);
         int maxDepth = 0, deep = 0;
         for (var c = 0; c <= MaxColumns; c++)
         {
@@ -87,7 +92,7 @@ public readonly record struct CodeShape(int MaxDepth, int DeepLines, int LongLin
             }
         }
 
-        return new CodeShape(maxDepth, deep, longLines);
+        return (maxDepth, deep);
     }
 }
 

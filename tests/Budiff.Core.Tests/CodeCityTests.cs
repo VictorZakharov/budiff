@@ -151,6 +151,28 @@ public sealed class CodeCityTests
         Assert.Equal(new[] { 0, 1, 2 }, order.OrderBy(i => i));
     }
 
+    // Three boxes that each cover the next: the cycle is broken once, at the
+    // farthest one.
+    [Fact]
+    public void DrawOrder_breaks_a_cycle_at_the_farthest_box()
+    {
+        BoxDrawOrder.Box[] boxes =
+        [
+            new(new Vector3(2, 1, 1), new Vector3(3, 2, 3)),
+            new(new Vector3(1, 2, 1), new Vector3(3, 3, 2)),
+            new(new Vector3(1, 1, 2), new Vector3(2, 3, 3)),
+        ];
+        var eye = new Vector3(10, 10, 10);
+        Assert.Equal(-1, BoxDrawOrder.Behind(boxes[0], boxes[1], eye));
+        Assert.Equal(-1, BoxDrawOrder.Behind(boxes[1], boxes[2], eye));
+        Assert.Equal(-1, BoxDrawOrder.Behind(boxes[2], boxes[0], eye));
+
+        var before = BoxDrawOrder.Cycles;
+        var order = BoxDrawOrder.Sort(boxes, eye, new[] { (0, 1), (1, 2), (2, 0) }, i => i);
+        Assert.Equal(before + 1, BoxDrawOrder.Cycles);
+        Assert.Equal(new[] { 2, 0, 1 }, order);
+    }
+
     private static CityBlock Building(CityModel model, string name) => model.Buildings.Single(b => b.Name == name);
 
     private static AnalysisNode SampleTree()

@@ -67,11 +67,11 @@ internal static partial class MarkdownLinks
                 : null;
         }
 
-        if (documentPath is null)
-        {
-            return null;
-        }
+        return documentPath is null ? null : ResolveInProject(url, documentPath);
+    }
 
+    private static LinkTarget? ResolveInProject(string url, string documentPath)
+    {
         var hash = url.IndexOf('#');
         var fragment = hash >= 0 && hash < url.Length - 1 ? Unescape(url[(hash + 1)..]) : null;
         var end = url.IndexOfAny(['?', '#']);
@@ -82,7 +82,7 @@ internal static partial class MarkdownLinks
         }
 
         var resolved = Normalize(path.StartsWith('/') ? string.Empty : Folder(documentPath), path);
-        if (resolved is null || resolved.Length == 0)
+        if (string.IsNullOrEmpty(resolved))
         {
             return null;
         }

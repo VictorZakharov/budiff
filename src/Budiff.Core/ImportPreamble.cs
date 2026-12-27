@@ -24,57 +24,7 @@ public static partial class ImportPreamble
     // skip (or nothing follows them).
     public static int FirstUsefulLine(IReadOnlyList<string?> lines)
     {
-        var lastImport = -1;
-        var inComment = false;
-        for (var i = 0; i < lines.Count; i++)
-        {
-            var line = (lines[i] ?? string.Empty).Trim();
-            if (inComment)
-            {
-                inComment = !line.Contains("*/", StringComparison.Ordinal);
-                continue;
-            }
-
-            if (line.Length == 0 || line.StartsWith("//", StringComparison.Ordinal))
-            {
-                continue;
-            }
-
-            if (line.StartsWith("/*", StringComparison.Ordinal))
-            {
-                inComment = line.IndexOf("*/", 2, StringComparison.Ordinal) < 0;
-                continue;
-            }
-
-            // 'use strict'; "use client"
-            if (line[0] is '\'' or '"')
-            {
-                continue;
-            }
-
-            var isImport = IsImportStart(line);
-            if (!isImport && !IsReExportStart(line))
-            {
-                break;
-            }
-
-            // The whole statement: an import may span lines ("import {" ... "} from './x'").
-            var end = i;
-            while (!Ends(lines[end] ?? string.Empty) && end + 1 < lines.Count && end - i < MaxStatementLines)
-            {
-                end++;
-            }
-
-            // "export {" is a re-export only when it names a module.
-            if (!isImport && !FromModule().IsMatch(Join(lines, i, end)))
-            {
-                break;
-            }
-
-            lastImport = end;
-            i = end;
-        }
-
+        var lastImport = LastImportLine(lines);
         if (lastImport < 0)
         {
             return 0;
@@ -89,6 +39,72 @@ public static partial class ImportPreamble
         }
 
         return 0;
+    }
+
+    // Where the last import (or re-export) of the opening block ends; -1 when
+    // the file does not open with one.
+    private static int LastImportLine(IReadOnlyList<string?> lines)
+    {
+        var lastImport = -1;
+        var inComment = false;
+        for (var i = 0; i < lines.Count; i++)
+        {
+            var line = (lines[i] ?? string.Empty).Trim();
+            if (SkipsLine(line, ref inComment))
+            {
+                continue;
+            }
+
+            if (ImportEnd(lines, i, line) is not { } end)
+            {
+                break;
+            }
+
+            lastImport = end;
+            i = end;
+        }
+
+        return lastImport;
+    }
+
+    // Lines that may stand between imports: blanks, comments, and directives
+    // ('use strict'; "use client").
+    private static bool SkipsLine(string line, ref bool inComment)
+    {
+        if (inComment)
+        {
+            inComment = !line.Contains("*/", StringComparison.Ordinal);
+            return true;
+        }
+
+        if (line.StartsWith("/*", StringComparison.Ordinal))
+        {
+            inComment = line.IndexOf("*/", 2, StringComparison.Ordinal) < 0;
+            return true;
+        }
+
+        return line.Length == 0 || line.StartsWith("//", StringComparison.Ordinal) || line[0] is '\'' or '"';
+    }
+
+    // The last line of the import or re-export starting at line start (first
+    // is that line, trimmed); null when another statement starts there.
+    private static int? ImportEnd(IReadOnlyList<string?> lines, int start, string first)
+    {
+        var isImport = IsImportStart(first);
+        if (!isImport && !IsReExportStart(first))
+        {
+            return null;
+        }
+
+        // The whole statement: an import may span lines ("import {" ... "} from './x'").
+        var end = start;
+        while (!Ends(lines[end] ?? string.Empty) && end + 1 < lines.Count && end - start < MaxStatementLines)
+        {
+            end++;
+        }
+
+        // "export {" is a re-export only when it names a module.
+        return isImport || FromModule().IsMatch(Join(lines, start, end)) ? end : null;
     }
 
     private static bool IsImportStart(string line)

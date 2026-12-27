@@ -292,27 +292,7 @@ internal sealed class MarkdownRenderer
             for (var c = 0; c < rows[r].Count && c < columns; c++)
             {
                 var content = Stack((TableCell)rows[r][c], foreground, depth: 0);
-                var alignment = c < table.ColumnDefinitions.Count ? table.ColumnDefinitions[c].Alignment : null;
-                foreach (var text in content.Children.OfType<TextBlock>())
-                {
-                    text.TextAlignment = alignment switch
-                    {
-                        TableColumnAlign.Center => TextAlignment.Center,
-                        TableColumnAlign.Right => TextAlignment.Right,
-                        _ => TextAlignment.Left,
-                    };
-                }
-
-                foreach (var images in content.Children.OfType<WrapPanel>())
-                {
-                    images.HorizontalAlignment = alignment switch
-                    {
-                        TableColumnAlign.Center => HorizontalAlignment.Center,
-                        TableColumnAlign.Right => HorizontalAlignment.Right,
-                        _ => HorizontalAlignment.Left,
-                    };
-                }
-
+                AlignContent(content, c < table.ColumnDefinitions.Count ? table.ColumnDefinitions[c].Alignment : null);
                 var cell = new Border
                 {
                     BorderBrush = _rule,
@@ -333,6 +313,26 @@ internal sealed class MarkdownRenderer
         }
 
         return grid;
+    }
+
+    // A table cell's text and pictures, along its column's alignment.
+    private static void AlignContent(Panel content, TableColumnAlign? alignment)
+    {
+        var (text, pictures) = alignment switch
+        {
+            TableColumnAlign.Center => (TextAlignment.Center, HorizontalAlignment.Center),
+            TableColumnAlign.Right => (TextAlignment.Right, HorizontalAlignment.Right),
+            _ => (TextAlignment.Left, HorizontalAlignment.Left),
+        };
+        foreach (var block in content.Children.OfType<TextBlock>())
+        {
+            block.TextAlignment = text;
+        }
+
+        foreach (var images in content.Children.OfType<WrapPanel>())
+        {
+            images.HorizontalAlignment = pictures;
+        }
     }
 
     private static int CellWeight(TableCell cell)
@@ -509,25 +509,12 @@ internal sealed class MarkdownRenderer
     // fit, or the width/height the HTML asks for.
     private PictureSlot Picture(string? url, string alt, LinkTarget? link, double? width, double? height)
     {
-        var placeholder = new TextBlock
-        {
-            FontSize = BodySize,
-            FontStyle = FontStyle.Italic,
-            TextWrapping = TextWrapping.Wrap,
-            Foreground = link is null ? _theme.MutedText : _link,
-            Inlines = new InlineCollection { new Run("\U0001F5BC " + (alt.Length > 0 ? alt : url ?? "image")) },
-        };
-        if (link is { Kind: LinkKind.External })
-        {
-            placeholder.Inlines.Add(ExternalIcon(link, _link));
-        }
-
         // A picture linked to a picture (a screenshot wrapped in a link to
         // itself) is looked at, not opened as a file.
         var zoomable = link is null || IsPictureFile(link);
         var slot = new PictureSlot
         {
-            Child = placeholder,
+            Child = PictureStandIn(url, alt, link),
             HorizontalAlignment = HorizontalAlignment.Left,
             Margin = new Thickness(0, 2, 10, 2),
             Alt = alt,
@@ -558,39 +545,64 @@ internal sealed class MarkdownRenderer
             && _context is { } context
             && _images is { } images)
         {
-            slot.Source = source.Value;
-            slot.LoadState = "loading";
-            var side = _side;
-
-            // Taken here, on the UI thread: reaching for Dispatcher.UIThread
-            // from the loading thread could adopt that thread as the UI one
-            // while there is none (between headless tests).
-            var ui = Dispatcher.UIThread;
-            images.LoadAsync(context, source.Value, side).ContinueWith(
-                loaded =>
-                {
-                    slot.LoadState = loaded.IsCompletedSuccessfully
-                        ? loaded.Result is null ? "no picture" : "decoded"
-                        : "failed: " + loaded.Exception?.GetBaseException().Message;
-                    ui.Post(() =>
-                    {
-                        if (loaded.IsCompletedSuccessfully && loaded.Result is { } bitmap)
-                        {
-                            slot.Child = Fitted(bitmap, width, height);
-                            slot.Picture = bitmap;
-                            slot.LoadFull = () => MarkdownImages.LoadFullAsync(context, source.Value, side);
-                            slot.LoadState = "shown";
-                            if (zoomable && _zoom is not null)
-                            {
-                                slot.Cursor = HandCursor;
-                            }
-                        }
-                    });
-                },
-                System.Threading.Tasks.TaskScheduler.Default);
+            LoadPicture(slot, images, context, source.Value, width, height);
         }
 
         return slot;
+    }
+
+    private TextBlock PictureStandIn(string? url, string alt, LinkTarget? link)
+    {
+        var text = new TextBlock
+        {
+            FontSize = BodySize,
+            FontStyle = FontStyle.Italic,
+            TextWrapping = TextWrapping.Wrap,
+            Foreground = link is null ? _theme.MutedText : _link,
+            Inlines = new InlineCollection { new Run("\U0001F5BC " + (alt.Length > 0 ? alt : url ?? "image")) },
+        };
+        if (link is { Kind: LinkKind.External })
+        {
+            text.Inlines.Add(ExternalIcon(link, _link));
+        }
+
+        return text;
+    }
+
+    // Loads the picture off the UI thread and puts it in its slot, in place
+    // of the stand-in, when there is one.
+    private void LoadPicture(PictureSlot slot, MarkdownImages images, DocumentPreviewContext context, string path, double? width, double? height)
+    {
+        slot.Source = path;
+        slot.LoadState = "loading";
+        var side = _side;
+
+        // Taken here, on the UI thread: reaching for Dispatcher.UIThread
+        // from the loading thread could adopt that thread as the UI one
+        // while there is none (between headless tests).
+        var ui = Dispatcher.UIThread;
+        images.LoadAsync(context, path, side).ContinueWith(
+            loaded =>
+            {
+                slot.LoadState = loaded.IsCompletedSuccessfully
+                    ? loaded.Result is null ? "no picture" : "decoded"
+                    : "failed: " + loaded.Exception?.GetBaseException().Message;
+                ui.Post(() =>
+                {
+                    if (loaded.IsCompletedSuccessfully && loaded.Result is { } bitmap)
+                    {
+                        slot.Child = Fitted(bitmap, width, height);
+                        slot.Picture = bitmap;
+                        slot.LoadFull = () => MarkdownImages.LoadFullAsync(context, path, side);
+                        slot.LoadState = "shown";
+                        if (slot.Zoomable && _zoom is not null)
+                        {
+                            slot.Cursor = HandCursor;
+                        }
+                    }
+                });
+            },
+            System.Threading.Tasks.TaskScheduler.Default);
     }
 
     private static readonly string[] PictureExtensions = { ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".ico" };
@@ -850,7 +862,7 @@ internal sealed class MarkdownRenderer
             case LinkInline { IsImage: true } image:
                 // A picture inside running text: inline, never wider than the
                 // text it sits in.
-                var picture = Picture(image.Url, PlainText(image), style.LinkBrush is { } linkBrush && links.TryGetValue(linkBrush, out var around) ? around : null, width: null, height: null);
+                var picture = Picture(image.Url, PlainText(image), LinkAround(style, links), width: null, height: null);
                 picture.Margin = new Thickness(0, 0, 2, 0);
                 into.Add(new InlineUIContainer(picture));
                 break;
@@ -870,18 +882,7 @@ internal sealed class MarkdownRenderer
                 into.Add(MakeRun(entity.Transcoded.ToString(), style));
                 break;
             case HtmlInline html:
-                // Inline tags are dropped (their text, if any, is a sibling);
-                // only <br> and <img> mean something visible.
-                if (html.Tag.StartsWith("<br", StringComparison.OrdinalIgnoreCase))
-                {
-                    into.Add(new LineBreak());
-                }
-
-                foreach (var image in MarkdownLinks.HtmlImages(html.Tag))
-                {
-                    into.Add(new InlineUIContainer(Picture(image.Source, image.Alt, style.LinkBrush is { } htmlBrush && links.TryGetValue(htmlBrush, out var htmlAround) ? htmlAround : null, image.Width, image.Height)));
-                }
-
+                AddHtml(into, html, style, links);
                 break;
             case TaskList task:
                 into.Add(MakeRun(task.Checked ? "☑ " : "☐ ", style));
@@ -891,6 +892,25 @@ internal sealed class MarkdownRenderer
                 break;
         }
     }
+
+    // Inline tags are dropped (their text, if any, is a sibling); only <br>
+    // and <img> mean something visible.
+    private void AddHtml(InlineCollection into, HtmlInline html, Style style, LinkMap links)
+    {
+        if (html.Tag.StartsWith("<br", StringComparison.OrdinalIgnoreCase))
+        {
+            into.Add(new LineBreak());
+        }
+
+        foreach (var image in MarkdownLinks.HtmlImages(html.Tag))
+        {
+            into.Add(new InlineUIContainer(Picture(image.Source, image.Alt, LinkAround(style, links), image.Width, image.Height)));
+        }
+    }
+
+    // Where the link the text is in goes; null outside a link.
+    private static LinkTarget? LinkAround(Style style, LinkMap links)
+        => style.LinkBrush is { } brush ? links.GetValueOrDefault(brush) : null;
 
     private void AddLink(InlineCollection into, LinkInline link, LinkTarget? target, Style style, LinkMap links)
     {

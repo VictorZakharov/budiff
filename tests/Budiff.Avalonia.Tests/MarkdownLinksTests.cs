@@ -40,6 +40,9 @@ public sealed class MarkdownLinksTests
     [InlineData("https://github.com/x/y/issues", "External", "https://github.com/x/y/issues")]
     [InlineData("mailto:me@example.test", "External", "mailto:me@example.test")]
     [InlineData("//cdn.example.test/a.png", "External", "https://cdn.example.test/a.png")]
+    [InlineData("?plain=1#top", "Anchor", "top")]
+    [InlineData("guide.md?plain=1", "File", "docs/guide.md")]
+    [InlineData(" sub\\\\x.md ", "File", "docs/sub/x.md")]
     public void Resolve_FollowsGitHubRules(string url, string kind, string value)
     {
         var target = MarkdownLinks.Resolve(url, "docs/README.md");
@@ -57,6 +60,16 @@ public sealed class MarkdownLinksTests
     [InlineData("#")]
     public void Resolve_RefusesWhatItCannotOpen(string url)
         => Assert.Null(MarkdownLinks.Resolve(url, "docs/README.md"));
+
+    // Without the document's own path only what needs none resolves.
+    [Fact]
+    public void Resolve_WithoutADocument()
+    {
+        Assert.Null(MarkdownLinks.Resolve("a.md", null));
+        Assert.Null(MarkdownLinks.Resolve("?x", "docs/README.md"));
+        Assert.Equal(new LinkTarget(LinkKind.Anchor, "a"), MarkdownLinks.Resolve("#a", null));
+        Assert.Equal(new LinkTarget(LinkKind.External, "https://x.y"), MarkdownLinks.Resolve("https://x.y", null));
+    }
 
     [Fact]
     public void Anchors_UseGitHubSlugs_NumberingRepeats()
