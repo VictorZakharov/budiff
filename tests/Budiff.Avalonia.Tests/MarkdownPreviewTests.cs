@@ -3,9 +3,12 @@ using System.Collections.Generic;
 using System.Linq;
 using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Controls.Documents;
 using Avalonia.Headless;
 using Avalonia.Headless.XUnit;
 using Avalonia.Input;
+using Avalonia.Layout;
+using Avalonia.Media;
 using Avalonia.VisualTree;
 using Budiff;
 using Budiff.Avalonia.Markdown;
@@ -160,6 +163,61 @@ public sealed class MarkdownPreviewTests
         UiSnapshot.Pump();
         Assert.Null(host.Content);
         Assert.True(view.FindControl<ItemsControl>("RowsHost")!.IsEffectivelyVisible);
+        window.Close();
+    }
+
+    // Every kind of inline piece in one paragraph: breaks, entities, code,
+    // links with their icon, a mail address, pictures standing in as text.
+    [AvaloniaFact]
+    public void Inlines_RenderEachKind()
+    {
+        const string doc = "A &amp; `b`<br>c  \nd\ne <span>f</span> <me@example.test> [g](https://x.y) ![h](missing.png) <a href=\"https://x.y\">i <img src=\"no.png\" alt=\"j\"></a> ~~k~~\n";
+        var model = Model(doc, doc);
+        model.Previewer = new MarkdownPreviewer(new TextMateSyntaxHighlighter());
+        model.ShowPreview = true;
+        var view = new DiffView { DataContext = model };
+        var window = new Window { Width = 820, Height = 400, Content = view };
+        window.Show();
+        UiSnapshot.Pump();
+
+        var host = view.FindControl<ContentControl>("PreviewHost")!;
+        var block = host.GetVisualDescendants().OfType<SelectableTextBlock>().First();
+        var pieces = block.Inlines!.Select(i => i switch
+        {
+            Run run => run.Text,
+            LineBreak => "|",
+            InlineUIContainer { Child: { } child } => "{" + string.Concat(child.GetVisualDescendants().OfType<TextBlock>().SelectMany(t => t.Inlines!.OfType<Run>()).Select(r => r.Text)) + "}",
+            _ => i.GetType().Name,
+        });
+        Assert.Equal(
+            "A & b|c|d e f me@example.test{} g{} {\U0001F5BC h} i {\U0001F5BC j}{} k",
+            string.Concat(pieces));
+        window.Close();
+    }
+
+    // Pictures wide, prose wider than numbers, and each column's alignment.
+    [AvaloniaFact]
+    public void Table_AlignsAndWeighsItsColumns()
+    {
+        const string doc = "| a | b | c |\n|:-:|--:|---|\n| 1 | 22 | a much longer cell that takes the room it needs here |\n| ![p](p.png) | 3 |\n";
+        var model = Model(doc, doc);
+        model.Previewer = new MarkdownPreviewer(new TextMateSyntaxHighlighter());
+        model.ShowPreview = true;
+        var view = new DiffView { DataContext = model };
+        var window = new Window { Width = 820, Height = 400, Content = view };
+        window.Show();
+        UiSnapshot.Pump();
+
+        var host = view.FindControl<ContentControl>("PreviewHost")!;
+        var grid = host.GetVisualDescendants().OfType<Grid>().First(g => g.ColumnDefinitions.Count == 3 && g.Children.OfType<Border>().Any());
+        Assert.Equal(new double[] { 40, 4, 40 }, grid.ColumnDefinitions.Select(c => c.Width.Value));
+        var cells = grid.Children.OfType<Border>().ToList();
+        var firstRow = cells.Where(c => Grid.GetRow(c) == 1).Select(c => ((StackPanel)c.Child!).Children.OfType<TextBlock>().First().TextAlignment);
+        Assert.Equal(new[] { TextAlignment.Center, TextAlignment.Right, TextAlignment.Left }, firstRow);
+        Assert.Equal(HorizontalAlignment.Center, cells.SelectMany(c => ((StackPanel)c.Child!).Children.OfType<WrapPanel>()).First().HorizontalAlignment);
+        Assert.Equal(new Thickness(1, 1, 1, 1), cells[0].BorderThickness);
+        Assert.Equal(new Thickness(0, 0, 1, 1), cells.First(c => Grid.GetRow(c) == 1 && Grid.GetColumn(c) == 1).BorderThickness);
+        Assert.All(cells, c => Assert.Equal(Grid.GetRow(c) == 0, c.Background is not null));
         window.Close();
     }
 

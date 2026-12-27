@@ -474,6 +474,37 @@ public sealed partial class PullRequestModeTests
         Assert.Equal(new[] { 2 }, vm.Items.Select(r => r.PullRequest.Number));
     }
 
+    // The rows shown while GitHub answers keep to the picked state too.
+    [Fact]
+    public async Task Picker_Typing_NarrowsByState()
+    {
+        var source = new FakePullRequestSource(new[] { Pr(1, "victor"), Pr(2, "victor", "MERGED"), Pr(4, "victor", "CLOSED"), Pr(5, "ada") });
+        var vm = new PullRequestPickerViewModel(source);
+        await vm.InitializeAsync();
+        vm.AuthorText = "anyone";
+        await vm.SearchNowAsync();
+        source.SearchGate = new TaskCompletionSource().Task;
+
+        foreach (var (state, numbers) in new[]
+        {
+            (PullRequestStateFilter.Open, new[] { 1, 5 }),
+            (PullRequestStateFilter.Merged, new[] { 2 }),
+            (PullRequestStateFilter.Closed, new[] { 4 }),
+            (PullRequestStateFilter.All, new[] { 1, 2, 4, 5 }),
+        })
+        {
+            vm.SelectedState = vm.States.Single(s => s.Value == state);
+            vm.SearchText = "change";
+            Assert.Equal(numbers, vm.Items.Select(r => r.PullRequest.Number));
+            vm.SearchText = "\"change\" ";
+            Assert.Equal(numbers, vm.Items.Select(r => r.PullRequest.Number));
+        }
+
+        // A number no list showed: nothing to stand in with.
+        vm.SearchText = "#99";
+        Assert.Empty(vm.Items);
+    }
+
     // For a GitHub repository listed whole, typing also finds the recent PRs
     // no list showed: the picker fetched them in the background.
     [Fact]
