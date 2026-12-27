@@ -49,36 +49,38 @@ public static class DiffRowCollapser
             var runLen = j - i;
             if (runLen > (2 * contextLines) + 1 && !expandedGaps.Contains(i))
             {
-                var lead = i == 0 ? 0 : contextLines;
-                var trail = j == n ? 0 : contextLines;
-                for (var k = i; k < i + lead; k++)
-                {
-                    items.Add(Item.Content(k));
-                }
-
-                var hidden = runLen - lead - trail;
-                if (hidden > 0)
-                {
-                    items.Add(Item.Gap(i, hidden));
-                }
-
-                for (var k = j - trail; k < j; k++)
-                {
-                    items.Add(Item.Content(k));
-                }
+                AddFolded(items, i, j, lead: i == 0 ? 0 : contextLines, trail: j == n ? 0 : contextLines);
             }
             else
             {
-                for (var k = i; k < j; k++)
-                {
-                    items.Add(Item.Content(k));
-                }
+                AddContent(items, i, j);
             }
 
             i = j;
         }
 
         return items;
+    }
+
+    // The run [from, to) as its first lead rows, a gap, and its last trail rows.
+    private static void AddFolded(List<Item> items, int from, int to, int lead, int trail)
+    {
+        AddContent(items, from, from + lead);
+        var hidden = to - from - lead - trail;
+        if (hidden > 0)
+        {
+            items.Add(Item.Gap(from, hidden));
+        }
+
+        AddContent(items, to - trail, to);
+    }
+
+    private static void AddContent(List<Item> items, int from, int to)
+    {
+        for (var k = from; k < to; k++)
+        {
+            items.Add(Item.Content(k));
+        }
     }
 
     public static string GapText(int hidden)

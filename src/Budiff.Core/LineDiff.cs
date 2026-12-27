@@ -223,103 +223,89 @@ public static class LineDiff
         return ops;
     }
 
+    // Null when the sides differ by more than MaxEditDistance edits.
     private static List<Op>? BuildMyersOps(string[] a, string[] b)
     {
-        int n = a.Length, m = b.Length;
-        var cap = Math.Min(n + m, MaxEditDistance);
-        var offset = cap;
-        var v = new int[(2 * cap) + 1];
-        var trace = new List<int[]>(cap + 1);
+        var cap = Math.Min(a.Length + b.Length, MaxEditDistance);
+        return TraceEdits(a, b, cap) is { } trace ? BacktrackEdits(trace, cap, a.Length, b.Length) : null;
+    }
 
-        var reachedD = -1;
+    // The forward pass: for each edit distance d, how far every diagonal
+    // k = x - y reached before it (indexed k + cap), up to the distance that
+    // reaches the end of both sides. Null when cap edits are not enough.
+    private static List<int[]>? TraceEdits(string[] a, string[] b, int cap)
+    {
+        var reach = new int[(2 * cap) + 1];
+        var trace = new List<int[]>(cap + 1);
         for (var d = 0; d <= cap; d++)
         {
-            trace.Add((int[])v.Clone());
+            trace.Add((int[])reach.Clone());
             for (var k = -d; k <= d; k += 2)
             {
-                int x;
-                if (k == -d || (k != d && v[k - 1 + offset] < v[k + 1 + offset]))
+                var x = StepsDown(reach, d, k, cap) ? reach[k + 1 + cap] : reach[k - 1 + cap] + 1;
+                x = SkipEqual(a, b, x, x - k);
+                reach[k + cap] = x;
+                if (x >= a.Length && x - k >= b.Length)
                 {
-                    x = v[k + 1 + offset];
+                    return trace;
                 }
-                else
-                {
-                    x = v[k - 1 + offset] + 1;
-                }
-
-                var y = x - k;
-                while (x < n && y < m && a[x] == b[y])
-                {
-                    x++;
-                    y++;
-                }
-
-                v[k + offset] = x;
-                if (x >= n && y >= m)
-                {
-                    reachedD = d;
-                    break;
-                }
-            }
-
-            if (reachedD >= 0)
-            {
-                break;
             }
         }
 
-        if (reachedD < 0)
+        return null;
+    }
+
+    // Whether the furthest path to diagonal k arrives by an insertion (from
+    // the diagonal above) rather than a deletion.
+    private static bool StepsDown(int[] reach, int d, int k, int offset)
+        => k == -d || (k != d && reach[k - 1 + offset] < reach[k + 1 + offset]);
+
+    // The x where the run of equal lines starting at (x, y) ends.
+    private static int SkipEqual(string[] a, string[] b, int x, int y)
+    {
+        while (x < a.Length && y < b.Length && a[x] == b[y])
         {
-            return null;
+            x++;
+            y++;
         }
 
+        return x;
+    }
+
+    // The way back from the end of both sides to their start, one edit per
+    // traced distance, turned around into reading order.
+    private static List<Op> BacktrackEdits(List<int[]> trace, int offset, int n, int m)
+    {
         var ops = new List<Op>(n + m);
-        int px = n, py = m;
-        for (var d = reachedD; d > 0; d--)
+        int x = n, y = m;
+        for (var d = trace.Count - 1; d > 0; d--)
         {
-            var vv = trace[d];
-            var k = px - py;
-            int prevK;
-            if (k == -d || (k != d && vv[k - 1 + offset] < vv[k + 1 + offset]))
-            {
-                prevK = k + 1;
-            }
-            else
-            {
-                prevK = k - 1;
-            }
-
-            var prevX = vv[prevK + offset];
+            var reach = trace[d];
+            var k = x - y;
+            var prevK = StepsDown(reach, d, k, offset) ? k + 1 : k - 1;
+            var prevX = reach[prevK + offset];
             var prevY = prevX - prevK;
 
-            while (px > prevX && py > prevY)
-            {
-                ops.Add(new Op(0, px - 1, py - 1));
-                px--;
-                py--;
-            }
-
-            if (px == prevX)
-            {
-                ops.Add(new Op(2, px, py - 1));
-            }
-            else
-            {
-                ops.Add(new Op(1, px - 1, py));
-            }
-
-            px = prevX;
-            py = prevY;
+            AddEqualBack(ops, ref x, ref y, prevX, prevY);
+            ops.Add(x == prevX ? new Op(2, x, y - 1) : new Op(1, x - 1, y));
+            x = prevX;
+            y = prevY;
         }
 
-        while (px > 0 && py > 0)
-        {
-            ops.Add(new Op(0, px - 1, py - 1));
-            px--;
-            py--;
-        }
-
+        AddEqualBack(ops, ref x, ref y, 0, 0);
         ops.Reverse();
         return ops;
+    }
+
+    // The equal lines before (x, y), last first, until either side is back at
+    // toX / toY.
+    private static void AddEqualBack(List<Op> ops, ref int x, ref int y, int toX, int toY)
+    {
+        while (x > toX && y > toY)
+        {
+            ops.Add(new Op(0, x - 1, y - 1));
+            x--;
+            y--;
+        }
     }
 }

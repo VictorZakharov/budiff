@@ -73,15 +73,7 @@ public static class BoxDrawOrder
             {
                 // A cycle (three or more boxes covering each other in turn):
                 // break it at the farthest box still waiting.
-                var farthest = -1;
-                for (var i = 0; i < count; i++)
-                {
-                    if (!done[i] && waiting[i] > 0 && (farthest < 0 || far[i] > far[farthest]))
-                    {
-                        farthest = i;
-                    }
-                }
-
+                var farthest = FarthestWaiting(waiting, done, far);
                 waiting[farthest] = 0;
                 ready.Enqueue(farthest, -far[farthest]);
                 Cycles++;
@@ -108,6 +100,20 @@ public static class BoxDrawOrder
         }
 
         return order;
+    }
+
+    private static int FarthestWaiting(int[] waiting, bool[] done, float[] far)
+    {
+        var farthest = -1;
+        for (var i = 0; i < waiting.Length; i++)
+        {
+            if (!done[i] && waiting[i] > 0 && (farthest < 0 || far[i] > far[farthest]))
+            {
+                farthest = i;
+            }
+        }
+
+        return farthest;
     }
 
     // -1: a is behind b (draw a first); 1: b is behind a; 0: no constraint.

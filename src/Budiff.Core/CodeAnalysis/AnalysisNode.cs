@@ -138,6 +138,24 @@ public sealed class AnalysisNode
         }
     }
 
+    // By the key; equal values by size, then by name.
+    private static int CompareAscending(AnalysisNode a, AnalysisNode b, AnalysisSortKey key)
+    {
+        if (key == AnalysisSortKey.Name)
+        {
+            return string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase);
+        }
+
+        var cmp = a.SortValue(key).CompareTo(b.SortValue(key));
+        if (cmp != 0)
+        {
+            return cmp;
+        }
+
+        cmp = a.Lines.Total.CompareTo(b.Lines.Total);
+        return cmp != 0 ? cmp : string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase);
+    }
+
     public void SortAndScale(AnalysisSortKey key, bool ascending)
     {
         if (Children.Count == 0)
@@ -145,22 +163,7 @@ public sealed class AnalysisNode
             return;
         }
 
-        Comparison<AnalysisNode> ascendingCompare = (a, b) =>
-        {
-            if (key == AnalysisSortKey.Name)
-            {
-                return string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase);
-            }
-
-            var cmp = a.SortValue(key).CompareTo(b.SortValue(key));
-            if (cmp != 0)
-            {
-                return cmp;
-            }
-
-            cmp = a.Lines.Total.CompareTo(b.Lines.Total);
-            return cmp != 0 ? cmp : string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase);
-        };
+        Comparison<AnalysisNode> ascendingCompare = (a, b) => CompareAscending(a, b, key);
 
         // By name, folders come first either way (as in a file manager); the
         // direction orders the names within each group.
